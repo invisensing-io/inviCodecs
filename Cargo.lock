@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "invicodecs"
 version = "0.1.0"
+
+[[package]]
+name = "invicodecs-hdf5"
+version = "0.1.0"
+dependencies = [
+ "invicodecs",
+]

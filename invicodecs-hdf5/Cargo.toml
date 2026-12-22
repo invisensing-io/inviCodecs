@@ -1,0 +1,27 @@
+[package]
+name = "invicodecs-hdf5"
+description = "HDF5 filter plugin for the inviCodecs DAS compression codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["plugin"]
+# Exports the two functions HDF5 looks for in a plugin. A program that links
+# this crate to register the filter itself does without them.
+plugin = []
+
+[dependencies]
+invicodecs = { path = "../invicodecs", version = "0.1.0" }
+
+[lints]
+workspace = true
