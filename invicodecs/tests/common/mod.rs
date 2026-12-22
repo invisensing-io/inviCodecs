@@ -2,6 +2,9 @@
 //! that every machine makes the same samples.
 #![allow(dead_code)]
 
+pub mod crafted;
+pub mod vectors;
+
 pub struct Random(u64);
 
 impl Random {

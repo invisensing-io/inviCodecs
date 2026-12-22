@@ -1,0 +1,4 @@
+# Never converted, whatever the settings of git.
+golden/*.ivc binary
+golden/*.i16 binary
+golden/*.f32 binary

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["invicodecs", "invicodecs-hdf5"]
+# The fuzz targets need a nightly compiler and libFuzzer: they are a workspace
+# of their own, so that the crates here stay without any dependency.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
