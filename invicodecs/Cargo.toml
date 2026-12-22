@@ -1,0 +1,18 @@
+[package]
+name = "invicodecs"
+description = "Compression codecs for distributed acoustic sensing (DAS): lossless int16 samples and float32 phase on a 2^-13 rad grid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published yet: the format is frozen by the first tagged release.
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["invicodecs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+authors = ["Invisensing"]
+readme = "README.md"
+keywords = ["das", "compression", "hdf5", "lossless", "sensing"]
+categories = ["compression", "science"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+chunks_exact_to_as_chunks = "allow"
+needless_range_loop = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
