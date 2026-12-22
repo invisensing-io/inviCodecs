@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The toolchain is the one of rust-toolchain.toml.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-latest
+            library: libinvicodecs_hdf5.so
+          # The same tests when the compiler may use AVX2 everywhere: the
+          # chunks must not change.
+          - name: Linux x86-64-v3
+            os: ubuntu-latest
+            library: libinvicodecs_hdf5.so
+            rustflags: -Ctarget-cpu=x86-64-v3
+          - name: macOS arm64
+            os: macos-latest
+            library: libinvicodecs_hdf5.dylib
+          - name: Windows x86-64
+            os: windows-latest
+            library: invicodecs_hdf5.dll
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo test --workspace --locked
+      - name: Every float32 through the codec
+        run: cargo test --release --locked -p invicodecs --test rounding -- --ignored
+      - name: Build the plugin
+        run: |
+          cargo build --release --locked -p invicodecs-hdf5
+          mkdir plugin
+          cp "target/release/${{ matrix.library }}" plugin/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Round trip through h5py
+        run: |
+          pip install numpy h5py
+          python tools/h5py_roundtrip.py
+        env:
+          HDF5_PLUGIN_PATH: ${{ github.workspace }}/plugin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin (${{ matrix.name }})
+          path: plugin
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - run: |
+          mkdir -p fuzz/corpus/decode fuzz/corpus/round_trip
+          cargo +nightly fuzz run decode fuzz/corpus/decode golden -- -max_total_time=120
+          cargo +nightly fuzz run round_trip fuzz/corpus/round_trip golden -- -max_total_time=120
