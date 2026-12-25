@@ -13,11 +13,14 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 
 ### inviCodec Phase
 
-- **1.0** (unreleased): first version. float32 phase rounded to 2^-13 rad.
-  Prediction from the two lines before, the last one or none, chosen for each
-  chunk, with a fitted correction; Huffman codes by context; one base per column
+- **2.0** (unreleased): float32 phase rounded to 2^-13 rad. Prediction from the
+  line before or from none, chosen for each chunk, with a correction of eleven
+  terms (five on the left, five on the line before, one two lines before) fitted
+  for the size of the residuals; Huffman codes by context; one base per column
   for phase far from zero; every sample that is not a predicted integer kept
   exactly.
+- 1.0 (never released): six terms, a straight line through the two lines before
+  as a third starting point.
 
 ## Library
 

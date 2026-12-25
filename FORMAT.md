@@ -10,7 +10,7 @@ Two codecs share the format:
 | Codec | Samples | Loss |
 |---|---|---|
 | **inviCodec Raw** (codec 1), version 1.0 | int16 | none |
-| **inviCodec Phase** (codec 2), version 1.0 | float32 phase in radians | rounding to a multiple of 2^-13 rad, nothing else |
+| **inviCodec Phase** (codec 2), version 2.0 | float32 phase in radians | rounding to a multiple of 2^-13 rad, nothing else |
 
 Contents:
 
@@ -19,7 +19,7 @@ Contents:
 3. [Versions](#3-versions): how they evolve, what a decoder does with a newer one
 4. [Stored body](#4-stored-body)
 5. [inviCodec Raw, version 1](#5-invicodec-raw-version-1)
-6. [inviCodec Phase, version 1](#6-invicodec-phase-version-1)
+6. [inviCodec Phase, version 2](#6-invicodec-phase-version-2)
 7. [Inside HDF5](#7-inside-hdf5)
 8. [Notes for encoders](#8-notes-for-encoders)
 
@@ -89,12 +89,12 @@ of an unknown codec is reported as such, whatever its mode.
 | Codec | Mode | Name | Parameter | Body |
 |---|---|---|---|---|
 | Raw | 0 | predictive | low bits left out, 0 to 15 | section 5 |
-| Phase | 0 | predictive | extrapolation, 0 to 2 | section 6 |
-| Phase | 1 | rebased | extrapolation, 0 to 2 | section 6 |
+| Phase | 0 | predictive | extrapolation, 0 or 1 | section 6 |
+| Phase | 1 | rebased | extrapolation, 0 or 1 | section 6 |
 | both | 2 | stored | 0 | section 4 |
 
 The *extrapolation* is what the prediction starts from (section 6.5): 0 =
-*linear*, 1 = *hold*, 2 = *zero*.
+*hold*, 1 = *zero*.
 
 A later version of a codec may add modes and extrapolations. A decoder that
 meets a combination of codec, mode and parameter which is not in this table
@@ -130,8 +130,9 @@ says which version of the codec wrote it.
 
 - The **major** number changes when the bytes get another meaning. A decoder
   refuses a major number greater than the ones it knows, and says that the chunk
-  was written by a newer version. It goes on reading every older one: a file
-  does not expire. Major number 0 is corrupt.
+  was written by a newer version. It goes on reading every older one that was
+  released: a file does not expire. Major number 0 is corrupt. Version 1 of
+  inviCodec Phase was never released; nothing has to read it.
 - The **minor** number changes when the encoder writes different bytes and the
   existing ones keep their meaning: a better choice of the predictors, or a new
   mode or extrapolation (byte 7). A decoder must accept any minor number. It
@@ -305,7 +306,7 @@ bytes.
 Each stream ends with its last symbol: less than 8 bits remain, all 0. A decoder
 must check it. The streams are independent of each other.
 
-## 6. inviCodec Phase, version 1
+## 6. inviCodec Phase, version 2
 
 The samples are rounded to integer multiples of 2^-13 rad; the integers are
 predicted, and the residuals get Huffman codes.
@@ -331,7 +332,7 @@ The decoded samples are `round(x)`, bit for bit.
 | Field | Type | Value |
 |---|---|---|
 | bases | | rebased mode only: section 6.3 |
-| `c[0]` to `c[5]` | f32 each | coefficients, from -16 to 16 included; a NaN is corrupt |
+| `c[0]` to `c[10]` | f32 each | coefficients, from -16 to 16 included; a NaN is corrupt |
 | exceptions | | section 6.4 |
 | codes | | section 6.6 |
 | streams | | section 6.7, one per strip |
@@ -390,36 +391,37 @@ first column of a strip.
 
 - **Line 0:** the prediction is `k[0][d-1]`, and 0 in the first column of a
   strip.
-- **Line 1:** the prediction is `k[0][d]`.
-- **Lines 2 and more:** the extrapolation `p`, the same for the whole chunk
-  (byte 7, bits 4-7), and a correction made of its errors around the sample.
+- **The other lines:** the extrapolation `p`, the same for the whole chunk (byte
+  7, bits 4-7), and a correction made of its errors around the sample.
 
   | Extrapolation | `p[t][d]` | From line |
   |---|---|---|
-  | 0, linear | `2 k[t-1][d] - k[t-2][d]` (wrapping, 32 bits) | 2 |
-  | 1, hold | `k[t-1][d]` | 1 |
-  | 2, zero | 0 | 0 |
+  | 0, hold | `k[t-1][d]` | 1 |
+  | 1, zero | 0 | 0 |
 
       e[t][d] = float32(k[t][d] - p[t][d])                 (the difference is wrapping, 32 bits)
 
-  `e` is 0 on the lines before the one of the last column of the table, and
-  outside the columns of the chunk. So on line 1, `e` is 0 with *linear*,
-  `k[1][d] - k[0][d]` with *hold* and `k[1][d]` with *zero*; the predictions of
-  the lines 0 and 1 themselves are the ones above, whatever the extrapolation.
-  `float32()` rounds to the nearest, ties to even. Then
+  `float32()` rounds to the nearest, ties to even. `e` is 0 on the lines before
+  the one of the last column of the table, and outside the columns of the chunk.
+  So on line 0, `e` is 0 with *hold* and `k[0][d]` with *zero*; the prediction of
+  line 0 itself is the one above, whatever the extrapolation. Then
 
-      s = c[2] e[t-1][d] + c[3] e[t-1][d-1]
-      s = s + c[4] e[t-1][d+1]
-      s = s + c[5] e[t-2][d]
+      s = c[5] e[t-1][d] + c[6] e[t-1][d-1]
+      s = s + c[7] e[t-1][d+1]
+      s = s + c[8] e[t-1][d-2]
+      s = s + c[9] e[t-1][d+2]
+      s = s + c[10] e[t-2][d]
+      s = s + c[4] e[t][d-5]
+      s = s + c[3] e[t][d-4]
+      s = s + c[2] e[t][d-3]
       s = s + c[1] e[t][d-2]
       s = s + c[0] e[t][d-1]
 
-  Here `e[t][d-1]` and `e[t][d-2]` count as 0 when `d - 1` or `d - 2` is not in
-  the strip of column `d`. (On the lines before, the neighbours are taken
-  across strips.)
+  Here `e[t][d-i]` counts as 0 when the column `d - i` is not in the strip of
+  column `d`. (On the lines before, the neighbours are taken across strips.)
 
-      correction = nearest integer to clamp(s, -2^30, 2^30), ties to even
-      prediction = clamp(p[t][d] + correction, -2^29, 2^29)     (the sum is wrapping, 32 bits)
+      correction = nearest integer to s, ties to even; -2^31 if s is not from -2^31 to below 2^31
+      prediction = p[t][d] + correction                    (wrapping, 32 bits)
 
 **The arithmetic of `s` is normative**: float32 operations, each rounded to the
 nearest (ties to even), in the order written, without fused multiply-add and
@@ -533,17 +535,15 @@ used about equally. Pairs are tried when the residuals would take less than 4
 bits each one by one, and kept if they take less.
 
 **inviCodec Phase.** The coefficients are a weighted least-squares fit on a
-sample of the chunk: about 4000 samples, in blocks of 32 columns spread over one
-line in 32. The size of a chunk is a sum of logarithms of residuals, not of
+sample of the chunk: 1000 to 3000 samples, in blocks of 32 columns spread over
+one line in 32. The size of a chunk is a sum of logarithms of residuals, not of
 squares, so each sample is weighted by the inverse of the mean square of the
 residuals around it: a loud place does not decide for the quiet ones. The
 weights come from the previous pass of the fit, which is repeated until it gains
-nothing. The encoder begins with the *linear* extrapolation, then tries *hold*,
-then *zero*, as long as each makes the residuals of the sample smaller, by 1/32
-bit per sample or more. *Linear* suits a phase that drifts
-smoothly from one line to the next; the others suit a phase that changes
-faster than the lines follow each other, where a straight line amplifies the
-noise. Integers are predicted up to a magnitude of 2^28 (32 768 rad). The
+nothing. The encoder tries both extrapolations, and keeps *hold* unless *zero*
+makes the residuals of the sample smaller by 1/32 bit per sample or more. *Hold*
+suits a phase that drifts, *zero* one whose lines have little to do with each
+other. Integers are predicted up to a magnitude of 2^28 (32 768 rad). The
 rebased mode is used when more than 1/1024 of the samples are beyond that, or
 when all integers share enough low zero bits to pay for the bases (float32
 samples far from zero are multiples of a larger step). The base of a column is

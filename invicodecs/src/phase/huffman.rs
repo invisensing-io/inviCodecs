@@ -279,16 +279,18 @@ mod avx2 {
     use super::*;
     use core::arch::x86_64::*;
 
-    /// Bit lengths of 8 values below 2^31, from the exponent of their
-    /// conversion to f32. Clearing the bit under the leading one keeps the
-    /// conversion from rounding up to the next power of two.
+    /// Bit lengths of 8 values, from the exponent of their conversion to f32.
+    /// Clearing the bit under the leading one keeps the conversion from
+    /// rounding up to the next power of two.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn bit_lengths(u: __m256i) -> __m256i {
         let v = _mm256_andnot_si256(_mm256_srli_epi32(u, 1), u);
         let exponent = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(v)), 23);
-        // 0 converts to 0, whose exponent field is 0
-        _mm256_max_epi32(_mm256_sub_epi32(exponent, _mm256_set1_epi32(126)), _mm256_setzero_si256())
+        // 0 converts to 0, whose exponent field is 0; from 2^31 on, the sign
+        // comes above the exponent
+        let length = _mm256_max_epi32(_mm256_sub_epi32(exponent, _mm256_set1_epi32(126)), _mm256_setzero_si256());
+        _mm256_min_epi32(length, _mm256_set1_epi32(32))
     }
 
     /// Keys and bit lengths by 8 columns; returns the first column left.
@@ -309,7 +311,6 @@ mod avx2 {
                     _mm256_cvtepu8_epi32(_mm_loadl_epi64(up.as_ptr().add(d).cast())),
                 )
             };
-            // The residuals of the encoder are below 2^31.
             let s = bit_lengths(v);
             let rotated = _mm256_permutevar8x32_epi32(s, rotate);
             let left = _mm256_blend_epi32(rotated, before, 1);

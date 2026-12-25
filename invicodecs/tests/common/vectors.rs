@@ -126,7 +126,9 @@ pub fn vectors() -> Vec<Vector> {
     all.push(floats("phase-long-codes", 120, 90, halves.collect()));
     all.push(floats("phase-hold", 70, 200, restless_phase(70, 200, 1, 18)));
     all.push(floats("phase-zero", 40, 200, restless_phase(40, 200, 0, 19)));
-    let far = restless_phase(70, 200, 0, 21).iter().map(|&x| x + 5000.0).collect();
+    // the first line gives the bases: constant, it leaves the others as they are
+    let mut far: Vec<f32> = restless_phase(70, 200, 0, 21).iter().map(|&x| x + 5000.0).collect();
+    far[..200].fill(5000.0);
     all.push(floats("phase-zero-rebased", 70, 200, far));
     all
 }

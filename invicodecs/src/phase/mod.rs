@@ -18,7 +18,7 @@ use crate::kernel::{Isa, Kernel, dispatched};
 use predict::{COEFFICIENTS, Coefficients, MAX_COEFFICIENT};
 
 /// Version of inviCodec Phase this library writes.
-pub const VERSION: Version = Version { major: 1, minor: 0 };
+pub const VERSION: Version = Version { major: 2, minor: 0 };
 
 /// Step of the grid the samples are rounded to, 2^-13 rad.
 pub const STEP: f32 = 1.0 / SCALE;
@@ -128,7 +128,7 @@ impl Encoder {
             _ => {
                 chunk::store(out, &[]);
                 out.extend(samples.iter().flat_map(|&x| round(x).to_le_bytes()));
-                (Mode::Stored, Extrapolation::Linear)
+                (Mode::Stored, Extrapolation::default())
             }
         };
         let info = ChunkInfo { codec: Codec::Phase, version: VERSION, mode, shift: 0, extrapolation, rows, cols };
@@ -322,9 +322,9 @@ fn rebase(e: &mut Encoder, x: &[f32], n: usize, needed: bool, out: &mut Vec<u8>)
 #[derive(Default)]
 pub struct Decoder {
     kernel: Option<Kernel>,
-    /// One line of residuals, and the last three lines of integers.
+    /// One line of residuals, and the last two lines of integers.
     residuals: Vec<u32>,
-    k: [Vec<i32>; 3],
+    k: [Vec<i32>; 2],
     bases: Vec<i64>,
     exceptions: Vec<(u32, u32)>,
     state: predict::State,
@@ -422,10 +422,10 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
     d.state.begin(n, info.extrapolation);
     for (t, out) in out.chunks_exact_mut(n).enumerate() {
         d.reader.line::<K>(&strips, &mut d.residuals)?;
-        // the lines t, t - 1 and t - 2
-        d.k.rotate_right(1);
-        let [k, k1, k2] = &mut d.k;
-        predict::rebuild::<K>(&mut d.state, t, k1, k2, &strips, &c, &d.residuals, k);
+        // the lines t and t - 1
+        d.k.swap(0, 1);
+        let [k, k1] = &mut d.k;
+        predict::rebuild::<K>(&mut d.state, t, k1, &strips, &c, &d.residuals, k);
         if info.mode == Mode::Rebased {
             for ((o, &k), &base) in out.iter_mut().zip(&*k).zip(&d.bases) {
                 let k = base.wrapping_add(k as i64).wrapping_shl(zero_bits);

@@ -1,15 +1,15 @@
 //! Prediction of the phase integers.
 //!
 //! The prediction of k(t, d) starts from a base, the same for a whole chunk:
-//! the straight line through the two lines before (most phase drifts), the line
-//! before, or zero. Six coefficients, applied to the errors the base made
+//! the line before, or zero. Eleven coefficients, applied to the errors the base made
 //! around the sample, correct it:
 //!
 //! ```text
-//! base(t, d) = 2 k(t-1, d) - k(t-2, d)  or  k(t-1, d)  or  0
-//! e(t, d) = k(t, d) - base(t, d), and 0 on the lines that have no base
-//! ((((c2 e(t-1,d) + c3 e(t-1,d-1)) + c4 e(t-1,d+1)) + c5 e(t-2,d))
-//!     + c1 e(t,d-2)) + c0 e(t,d-1)
+//! base(t, d) = k(t-1, d)  or  0
+//! e(t, d) = k(t, d) - base(t, d), and 0 before the first line that has a base
+//! part(t, d) = ((((c5 e(t-1,d) + c6 e(t-1,d-1)) + c7 e(t-1,d+1))
+//!     + c8 e(t-1,d-2)) + c9 e(t-1,d+2)) + c10 e(t-2,d)
+//! ((((part + c4 e(t,d-5)) + c3 e(t,d-4)) + c2 e(t,d-3)) + c1 e(t,d-2)) + c0 e(t,d-1)
 //! ```
 //!
 //! The correction is computed in f32, in exactly this order and without fused
@@ -20,20 +20,20 @@ use crate::chunk::Extrapolation;
 use crate::kernel::Isa;
 
 /// Coefficients of the correction.
-pub(crate) const COEFFICIENTS: usize = 6;
+pub(crate) const COEFFICIENTS: usize = 11;
+/// The first ones: the columns before the sample, on its line.
+const LEFT: usize = 5;
+/// Columns of the line before, on each side of the sample.
+const AROUND: usize = 2;
 pub(crate) type Coefficients = [f32; COEFFICIENTS];
 
 /// Largest magnitude of a coefficient.
 pub(crate) const MAX_COEFFICIENT: f32 = 16.0;
 
-/// Bound of the correction, then of the prediction.
-const MAX_CORRECTION: f32 = (1 << 30) as f32;
-const MAX_PREDICTION: i32 = 1 << 29;
-
 /// Lines of the state both sides keep.
 #[derive(Default)]
 pub(crate) struct State {
-    /// e(t, d) at index d + 1, with a zero on each side.
+    /// e(t, d) at index d + LEFT, with zeros on each side.
     e0: Vec<f32>,
     e1: Vec<f32>,
     e2: Vec<f32>,
@@ -48,7 +48,7 @@ impl State {
         self.extrapolation = extrapolation;
         for e in [&mut self.e0, &mut self.e1, &mut self.e2] {
             e.clear();
-            e.resize(n + 2, 0.0);
+            e.resize(LEFT + n + AROUND, 0.0);
         }
         self.part.resize(n, 0.0);
         self.base.resize(n, 0);
@@ -60,18 +60,14 @@ impl State {
         std::mem::swap(&mut self.e1, &mut self.e0);
     }
 
-    /// Sets the errors of line `t`, given with the two lines before it; those
-    /// that do not exist are not looked at.
+    /// Sets the errors of line `t`, given with the line before it, which is not
+    /// looked at if it does not exist.
     #[inline(always)]
-    fn errors(&mut self, t: usize, line: &[i32], k1: &[i32], k2: &[i32]) {
-        let e = &mut self.e0[1..=line.len()];
+    fn errors(&mut self, t: usize, line: &[i32], k1: &[i32]) {
+        let e = &mut self.e0[LEFT..][..line.len()];
         match self.extrapolation {
-            Extrapolation::Linear if t >= 2 => {
-                for (((e, &k), &k1), &k2) in e.iter_mut().zip(line).zip(k1).zip(k2) {
-                    *e = k.wrapping_sub(k1.wrapping_mul(2).wrapping_sub(k2)) as f32;
-                }
-            }
-            Extrapolation::Hold if t >= 1 => {
+            Extrapolation::Hold if t == 0 => e.fill(0.0),
+            Extrapolation::Hold => {
                 for ((e, &k), &k1) in e.iter_mut().zip(line).zip(k1) {
                     *e = k.wrapping_sub(k1) as f32;
                 }
@@ -81,28 +77,27 @@ impl State {
                     *e = k as f32;
                 }
             }
-            _ => e.fill(0.0),
         }
     }
 
-    /// Computes `base` and `part` from the two lines before.
+    /// Computes `base` and `part` from the lines before, of which `k1` is the
+    /// last.
     #[inline(always)]
-    fn extrapolate(&mut self, k1: &[i32], k2: &[i32], c: &Coefficients) {
+    fn extrapolate(&mut self, k1: &[i32], c: &Coefficients) {
         let n = k1.len();
-        let (e1, e2) = (&self.e1[..n + 2], &self.e2[..n + 2]);
-        let base = &mut self.base[..n];
         match self.extrapolation {
-            Extrapolation::Linear => {
-                for ((b, &k1), &k2) in base.iter_mut().zip(k1).zip(k2) {
-                    *b = k1.wrapping_mul(2).wrapping_sub(k2);
-                }
-            }
-            Extrapolation::Hold => base.copy_from_slice(k1),
-            Extrapolation::Zero => base.fill(0),
+            Extrapolation::Hold => self.base[..n].copy_from_slice(k1),
+            Extrapolation::Zero => self.base[..n].fill(0),
         }
-        let around = e1[1..n + 1].iter().zip(&e1[..n]).zip(&e1[2..n + 2]).zip(&e2[1..n + 1]);
-        for (p, (((&here, &left), &right), &before)) in self.part[..n].iter_mut().zip(around) {
-            *p = ((c[2] * here + c[3] * left) + c[4] * right) + c[5] * before;
+        // the errors of the line before from `right` columns after the sample
+        let e1 = |right: isize| &self.e1[LEFT.strict_add_signed(right)..][..n];
+        let near = e1(0).iter().zip(e1(-1)).zip(e1(1));
+        let far = e1(-2).iter().zip(e1(2)).zip(&self.e2[LEFT..][..n]);
+        for (p, (((&here, &left), &right), ((&left2, &right2), &before))) in
+            self.part[..n].iter_mut().zip(near.zip(far))
+        {
+            let near = (c[5] * here + c[6] * left) + c[7] * right;
+            *p = ((near + c[8] * left2) + c[9] * right2) + c[10] * before;
         }
     }
 }
@@ -117,8 +112,8 @@ pub(crate) fn unzigzag(u: u32) -> i32 {
     (u >> 1) as i32 ^ -((u & 1) as i32)
 }
 
-/// Rounds a value of magnitude at most 2^30 to the nearest integer, ties to
-/// even.
+/// Rounds to the nearest integer, ties to even; -2^31 for what does not fit 32
+/// bits, as the x86 instruction does.
 #[inline(always)]
 fn round_to_i32<K: Isa>(x: f32) -> i32 {
     const TWO_23: f32 = 8_388_608.0;
@@ -130,17 +125,20 @@ fn round_to_i32<K: Isa>(x: f32) -> i32 {
         let a = x.abs();
         if a < TWO_23 { ((a + TWO_23) - TWO_23).copysign(x) } else { x }
     };
-    // SAFETY: the caller's clamp keeps x finite and within +-2^30.
-    unsafe { r.to_int_unchecked() }
+    // the conversion of Rust stops at the largest integer
+    if r < 2_147_483_648.0 { r as i32 } else { i32::MIN }
 }
 
-/// The prediction. `part` is finite: the errors are integers below 2^31, and
-/// the coefficients are at most 16.
+/// What is added to the base, from the errors of the columns d - 1, d - 2...
+/// Everything is finite: the errors are integers of 32 bits, and the
+/// coefficients are at most 16.
 #[inline(always)]
-fn predict<K: Isa>(part: f32, base: i32, e_d1: f32, e_d2: f32, c: &Coefficients) -> i32 {
-    let correction = (part + c[1] * e_d2) + c[0] * e_d1;
-    let correction = round_to_i32::<K>(correction.clamp(-MAX_CORRECTION, MAX_CORRECTION));
-    base.wrapping_add(correction).clamp(-MAX_PREDICTION, MAX_PREDICTION)
+fn correction<K: Isa>(part: f32, left: [f32; LEFT], c: &Coefficients) -> i32 {
+    let mut sum = part;
+    for i in (0..LEFT).rev() {
+        sum += c[i] * left[i];
+    }
+    round_to_i32::<K>(sum)
 }
 
 /// Zig-zagged residuals of line `t` of `k` into `u`.
@@ -158,7 +156,7 @@ pub(crate) fn residuals<K: Isa>(
     let u = &mut u[..n];
     s.next_line();
     if t == 0 {
-        s.errors(t, line, &[], &[]);
+        s.errors(t, line, &[]);
         for (a, b) in strips.iter() {
             u[a] = zigzag(line[a]);
             for d in a + 1..b {
@@ -168,45 +166,54 @@ pub(crate) fn residuals<K: Isa>(
         return;
     }
     let k1 = &k[(t - 1) * n..t * n];
-    if t == 1 {
-        s.errors(t, line, k1, &[]);
-        for ((u, &k), &k1) in u.iter_mut().zip(line).zip(k1) {
-            *u = zigzag(k.wrapping_sub(k1));
-        }
-        return;
-    }
-    s.extrapolate(k1, &k[(t - 2) * n..(t - 1) * n], c);
+    s.extrapolate(k1, c);
     let (part, base) = (&s.part[..n], &s.base[..n]);
-    let e0 = &mut s.e0[..n + 2];
-    for ((e, &k), &b) in e0[1..=n].iter_mut().zip(line).zip(base) {
+    let e0 = &mut s.e0[..LEFT + n];
+    for ((e, &k), &b) in e0[LEFT..].iter_mut().zip(line).zip(base) {
         *e = k.wrapping_sub(b) as f32;
     }
-    let residual =
-        |d: usize, e_d1: f32, e_d2: f32| zigzag(line[d].wrapping_sub(predict::<K>(part[d], base[d], e_d1, e_d2, c)));
     // Every column at once, as if the line were a single strip...
-    let before = e0[1..n].iter().zip(&e0[..n - 1]);
-    for ((((u, &k), &p), &b), (&e_d1, &e_d2)) in
-        u[1..].iter_mut().zip(&line[1..]).zip(&part[1..]).zip(&base[1..]).zip(before)
+    let e0 = &e0[..];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `K::AVX2`; the slices have n values, and `e0` LEFT more.
+    let done = if K::AVX2 { unsafe { avx2::residuals(line, base, part, e0, c, u) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    let before = e0.array_windows::<LEFT>();
+    for ((((u, &k), &p), &b), &[e5, e4, e3, e2, e1]) in
+        u.iter_mut().zip(line).zip(part).zip(base).zip(before).skip(done)
     {
-        *u = zigzag(k.wrapping_sub(predict::<K>(p, b, e_d1, e_d2, c)));
+        *u = zigzag(k.wrapping_sub(b).wrapping_sub(correction::<K>(p, [e1, e2, e3, e4, e5], c)));
     }
-    // ...then the first two columns of each: they see nothing on their left.
+    // ...then the first columns of each: they see nothing of the one before.
     for (a, b) in strips.iter() {
-        u[a] = residual(a, 0.0, 0.0);
-        if a + 1 < b {
-            u[a + 1] = residual(a + 1, e0[a + 1], 0.0);
+        #[cfg(target_arch = "x86_64")]
+        if K::AVX2 && b - a >= 8 {
+            let mut e = [0.0; LEFT + 8];
+            e[LEFT..].copy_from_slice(&e0[LEFT + a..][..8]);
+            let eight = a..a + 8;
+            // SAFETY: `K::AVX2`; the slices have 8 values, and `e` LEFT more.
+            unsafe {
+                avx2::residuals(&line[eight.clone()], &base[eight.clone()], &part[eight.clone()], &e, c, &mut u[eight])
+            };
+            continue;
+        }
+        let mut left = [0.0; LEFT];
+        for d in a..b.min(a + LEFT) {
+            u[d] = zigzag(line[d].wrapping_sub(base[d]).wrapping_sub(correction::<K>(part[d], left, c)));
+            left.rotate_right(1);
+            left[0] = e0[LEFT + d];
         }
     }
 }
 
-/// Rebuilds line `t` from its residuals and the two lines before.
+/// Rebuilds line `t` from its residuals and the line before.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn rebuild<K: Isa>(
     s: &mut State,
     t: usize,
     k1: &[i32],
-    k2: &[i32],
     strips: &Strips,
     c: &Coefficients,
     u: &[u32],
@@ -221,17 +228,10 @@ pub(crate) fn rebuild<K: Isa>(
                 *k = v;
             }
         }
-        s.errors(t, line, k1, k2);
+        s.errors(t, line, k1);
         return;
     }
-    if t == 1 {
-        for ((k, &u), &k1) in line.iter_mut().zip(u).zip(k1) {
-            *k = k1.wrapping_add(unzigzag(u));
-        }
-        s.errors(t, line, k1, k2);
-        return;
-    }
-    s.extrapolate(k1, k2, c);
+    s.extrapolate(k1, c);
     let bounds = strips.bounds();
     let mut first = 0;
     while first < strips.count() {
@@ -259,14 +259,15 @@ fn rebuild_strips<K: Isa, const S: usize>(
     let n = line.len();
     let bounds = &bounds[..=S];
     let common = bounds.windows(2).map(|b| b[1] - b[0]).min().unwrap_or(0);
-    assert!(part.len() >= n && base.len() >= n && u.len() >= n && e0.len() > n);
+    assert!(part.len() >= n && base.len() >= n && u.len() >= n && e0.len() >= LEFT + n);
     assert!(bounds.iter().all(|&b| b <= n) && bounds.is_sorted());
-    let (mut e_d1, mut e_d2) = ([0f32; S], [0f32; S]);
+    // the errors of the columns before, from the nearest
+    let mut left = [[0f32; LEFT]; S];
     #[cfg(target_arch = "x86_64")]
     let done = if K::AVX2 && S == 8 {
         // SAFETY: `K::AVX2`; there are 8 strips of `common` columns or more
         // inside the slices, as checked above.
-        unsafe { avx2::rebuild(bounds, common, part, base, u, line, e0, c, &mut e_d1, &mut e_d2) }
+        unsafe { avx2::rebuild(bounds, common, part, base, u, line, e0, c, &mut left) }
     } else {
         0
     };
@@ -276,14 +277,13 @@ fn rebuild_strips<K: Isa, const S: usize>(
         debug_assert!(d < n);
         // SAFETY: d is a column of strip i, below n, the length checked above.
         unsafe {
-            let b = *base.get_unchecked(d);
-            let p = predict::<K>(*part.get_unchecked(d), b, e_d1[i], e_d2[i], c);
-            let v = p.wrapping_add(unzigzag(*u.get_unchecked(d)));
-            let e = v.wrapping_sub(b) as f32;
-            *line.get_unchecked_mut(d) = v;
-            *e0.get_unchecked_mut(d + 1) = e;
-            e_d2[i] = e_d1[i];
-            e_d1[i] = e;
+            let e = correction::<K>(*part.get_unchecked(d), left[i], c);
+            let e = e.wrapping_add(unzigzag(*u.get_unchecked(d)));
+            *line.get_unchecked_mut(d) = base.get_unchecked(d).wrapping_add(e);
+            let e = e as f32;
+            *e0.get_unchecked_mut(LEFT + d) = e;
+            left[i].rotate_right(1);
+            left[i][0] = e;
         }
     };
     for j in done..common {
@@ -305,12 +305,49 @@ mod avx2 {
     use crate::kernel::transpose8;
     use core::arch::x86_64::*;
 
+    /// Residuals of the columns by 8, as if they were in a single strip;
+    /// returns the first column left.
+    ///
+    /// # Safety
+    /// All slices have as many values, but `e0`, which has [`LEFT`] more.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn residuals(
+        line: &[i32],
+        base: &[i32],
+        part: &[f32],
+        e0: &[f32],
+        c: &Coefficients,
+        u: &mut [u32],
+    ) -> usize {
+        let c: [__m256; LEFT] = std::array::from_fn(|i| _mm256_set1_ps(c[i]));
+        let mut d = 0;
+        while d + 8 <= u.len() {
+            // SAFETY: 8 columns from d on, and the LEFT ones before them.
+            unsafe {
+                let e = e0.as_ptr().add(LEFT + d);
+                let mut sum = _mm256_loadu_ps(part.as_ptr().add(d));
+                for i in (0..LEFT).rev() {
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(c[i], _mm256_loadu_ps(e.sub(i + 1))));
+                }
+                // as `correction`; the conversion rounds ties to even
+                let k = _mm256_loadu_si256(line.as_ptr().add(d).cast());
+                let error = _mm256_sub_epi32(k, _mm256_loadu_si256(base.as_ptr().add(d).cast()));
+                let r = _mm256_sub_epi32(error, _mm256_cvtps_epi32(sum));
+                let zigzag = _mm256_xor_si256(_mm256_slli_epi32(r, 1), _mm256_srai_epi32(r, 31));
+                _mm256_storeu_si256(u.as_mut_ptr().add(d).cast(), zigzag);
+            }
+            d += 8;
+        }
+        d
+    }
+
     /// The first columns of 8 strips side by side, by blocks of 8; returns
     /// the number of columns done.
     ///
     /// # Safety
     /// `bounds` starts 8 strips of at least `common` columns inside the
-    /// slices, and `e0` has one value more.
+    /// slices, and `e0` has [`LEFT`] values more.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2")]
     #[inline]
@@ -323,16 +360,13 @@ mod avx2 {
         line: &mut [i32],
         e0: &mut [f32],
         c: &Coefficients,
-        e_d1: &mut [f32],
-        e_d2: &mut [f32],
+        left: &mut [[f32; LEFT]],
     ) -> usize {
-        assert!(e_d1.len() == 8 && e_d2.len() == 8);
+        assert!(left.len() == 8);
         let zero = _mm256_setzero_si256();
-        let (c0, c1) = (_mm256_set1_ps(c[0]), _mm256_set1_ps(c[1]));
-        let (low, high) = (_mm256_set1_ps(-MAX_CORRECTION), _mm256_set1_ps(MAX_CORRECTION));
-        let (least, most) = (_mm256_set1_epi32(-MAX_PREDICTION), _mm256_set1_epi32(MAX_PREDICTION));
-        // both are zero at the start of a line
-        let (mut m1, mut m2) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let c: [__m256; LEFT] = std::array::from_fn(|i| _mm256_set1_ps(c[i]));
+        // the errors of the columns before, zero at the start of a line
+        let mut m = [_mm256_setzero_ps(); LEFT];
         let mut j = 0;
         while j + 8 <= common {
             let (mut p, mut b, mut r) = ([zero; 8], [zero; 8], [zero; 8]);
@@ -348,18 +382,18 @@ mod avx2 {
             let (p, b, r) = (transpose8(p), transpose8(b), transpose8(r));
             let (mut v, mut e) = ([zero; 8], [zero; 8]);
             for q in 0..8 {
-                // as `predict`; the conversion rounds ties to even
-                let sum = _mm256_add_ps(_mm256_castsi256_ps(p[q]), _mm256_mul_ps(c1, m2));
-                let sum = _mm256_add_ps(sum, _mm256_mul_ps(c0, m1));
-                let correction = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(sum, low), high));
-                let predicted = _mm256_add_epi32(b[q], correction);
-                let predicted = _mm256_min_epi32(_mm256_max_epi32(predicted, least), most);
+                // as `correction`; the conversion rounds ties to even
+                let mut sum = _mm256_castsi256_ps(p[q]);
+                for i in (0..LEFT).rev() {
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(c[i], m[i]));
+                }
+                let correction = _mm256_cvtps_epi32(sum);
                 let sign = _mm256_sub_epi32(zero, _mm256_and_si256(r[q], _mm256_set1_epi32(1)));
                 let residual = _mm256_xor_si256(_mm256_srli_epi32(r[q], 1), sign);
-                v[q] = _mm256_add_epi32(predicted, residual);
-                m2 = m1;
-                m1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(v[q], b[q]));
-                e[q] = _mm256_castps_si256(m1);
+                let error = _mm256_add_epi32(correction, residual);
+                v[q] = _mm256_add_epi32(b[q], error);
+                m = [_mm256_cvtepi32_ps(error), m[0], m[1], m[2], m[3]];
+                e[q] = _mm256_castps_si256(m[0]);
             }
             let (v, e) = (transpose8(v), transpose8(e));
             for i in 0..8 {
@@ -367,40 +401,40 @@ mod avx2 {
                 // SAFETY: as above.
                 unsafe {
                     _mm256_storeu_si256(line.as_mut_ptr().add(d).cast(), v[i]);
-                    _mm256_storeu_si256(e0.as_mut_ptr().add(d + 1).cast(), e[i]);
+                    _mm256_storeu_si256(e0.as_mut_ptr().add(LEFT + d).cast(), e[i]);
                 }
             }
             j += 8;
         }
-        // SAFETY: both slices have 8 values.
-        unsafe {
-            _mm256_storeu_ps(e_d1.as_mut_ptr(), m1);
-            _mm256_storeu_ps(e_d2.as_mut_ptr(), m2);
+        for (i, m) in m.into_iter().enumerate() {
+            let mut values = [0f32; 8];
+            // SAFETY: 8 values.
+            unsafe { _mm256_storeu_ps(values.as_mut_ptr(), m) };
+            for (left, v) in left.iter_mut().zip(values) {
+                left[i] = v;
+            }
         }
         j
     }
 }
 
 /// The lines the encoder looks at to choose its predictor: one in 32, that
-/// have four lines before them.
+/// have three lines before them.
 fn sampled(rows: usize) -> impl Iterator<Item = usize> {
-    (4..rows).step_by(32)
+    (3..rows).step_by(32)
 }
 
 /// Lines before and columns after the sample, for the error each coefficient
 /// multiplies.
-const TERMS: [(usize, isize); COEFFICIENTS] = [(0, -1), (0, -2), (1, 0), (1, -1), (1, 1), (2, 0)];
-/// Columns the terms take on the left and on the right of a sample.
-const LEFT: usize = 2;
-const RIGHT: usize = 1;
+const TERMS: [(usize, isize); COEFFICIENTS] =
+    [(0, -1), (0, -2), (0, -3), (0, -4), (0, -5), (1, 0), (1, -1), (1, 1), (1, -2), (1, 2), (2, 0)];
 
 /// Neighbouring columns the fit takes together.
 const BLOCK: usize = 32;
-/// About the number of blocks the fit looks at: more changes nothing.
-const BLOCKS: usize = 128;
-/// Most passes of a fit, for the first extrapolation and for the others, which
-/// start from the weights of the one before.
-const PASSES: [usize; 3] = [8, 4, 4];
+/// Samples of the chunk for each block that the fit looks at: about 1 in 64.
+/// More blocks, or more than [`BLOCKS`], change little.
+const PER_BLOCK: usize = 64 * BLOCK;
+const BLOCKS: std::ops::RangeInclusive<usize> = 32..=96;
 
 /// 8 columns: the terms of [`TERMS`], then the error to predict.
 type Group = [[f32; 8]; COEFFICIENTS + 1];
@@ -415,31 +449,19 @@ pub(crate) struct Fit {
 }
 
 /// Chooses the extrapolation and its coefficients (encoder only).
-///
-/// From `Linear` on, the next one is tried as long as the last one was better:
-/// `Hold` lies between the two others.
 #[inline(always)]
 pub(crate) fn choose(k: &[i32], rows: usize, n: usize, fit: &mut Fit) -> (Extrapolation, Coefficients) {
-    let mut best = (Extrapolation::Linear, [0.0; COEFFICIENTS]);
-    if n <= LEFT + RIGHT || sampled(rows).next().is_none() {
-        return best;
+    if n <= LEFT + AROUND || sampled(rows).next().is_none() {
+        return (Extrapolation::Hold, [0.0; COEFFICIENTS]);
     }
-    let mut least = f32::INFINITY;
-    let all = [Extrapolation::Linear, Extrapolation::Hold, Extrapolation::Zero];
-    for (extrapolation, passes) in all.into_iter().zip(PASSES) {
-        let samples = fit.gather(k, rows, n, extrapolation) as f32;
-        if extrapolation == Extrapolation::Linear {
-            fit.first_weights(samples);
-        }
-        let (bits, c) = fit.solve(samples, passes);
-        // the estimate is not exact: a gain below 1/32 bit per sample may be a loss
-        if bits + 1.0 / 32.0 >= least {
-            break;
-        }
-        least = bits;
-        best = (extrapolation, c);
-    }
-    best
+    let samples = fit.gather(k, rows, n, Extrapolation::Hold) as f32;
+    fit.first_weights(samples);
+    let hold = fit.solve(samples, 8);
+    // the same samples: their weights are already good
+    fit.gather(k, rows, n, Extrapolation::Zero);
+    let zero = fit.solve(samples, 4);
+    // the estimate is not exact: a small gain may be a loss
+    if zero.0 + 1.0 / 32.0 < hold.0 { (Extrapolation::Zero, zero.1) } else { (Extrapolation::Hold, hold.1) }
 }
 
 impl Fit {
@@ -448,9 +470,10 @@ impl Fit {
     #[inline(always)]
     fn gather(&mut self, k: &[i32], rows: usize, n: usize, extrapolation: Extrapolation) -> usize {
         self.groups.clear();
-        let columns = n - LEFT - RIGHT;
+        let columns = n - LEFT - AROUND;
         let per_line = columns.div_ceil(BLOCK);
-        let step = (sampled(rows).count() * per_line).div_ceil(BLOCKS);
+        let blocks = (rows * n / PER_BLOCK).clamp(*BLOCKS.start(), *BLOCKS.end());
+        let step = (sampled(rows).count() * per_line).div_ceil(blocks);
         let mut samples = 0;
         for (i, t) in sampled(rows).enumerate() {
             for block in (i % step..per_line).step_by(step) {
@@ -458,17 +481,12 @@ impl Fit {
                 let len = BLOCK.min(columns - first);
                 samples += len;
                 // the errors of the lines t, t - 1 and t - 2, from `LEFT`
-                // columns before the block to `RIGHT` after it
-                let mut e = [[0f32; LEFT + BLOCK + RIGHT]; 3];
+                // columns before the block to `AROUND` after it
+                let mut e = [[0f32; LEFT + BLOCK + AROUND]; 3];
                 for (i, e) in e.iter_mut().enumerate() {
-                    let line = |t: usize| &k[t * n + first..][..LEFT + len + RIGHT];
-                    let (k0, k1, k2) = (line(t - i), line(t - i - 1), line(t - i - 2));
-                    for (((e, &k0), &k1), &k2) in e.iter_mut().zip(k0).zip(k1).zip(k2) {
-                        let base = match extrapolation {
-                            Extrapolation::Linear => k1.wrapping_mul(2).wrapping_sub(k2),
-                            Extrapolation::Hold => k1,
-                            Extrapolation::Zero => 0,
-                        };
+                    let line = |t: usize| &k[t * n + first..][..LEFT + len + AROUND];
+                    for ((e, &k0), &k1) in e.iter_mut().zip(line(t - i)).zip(line(t - i - 1)) {
+                        let base = if extrapolation == Extrapolation::Hold { k1 } else { 0 };
                         *e = k0.wrapping_sub(base) as f32;
                     }
                 }
@@ -502,23 +520,23 @@ impl Fit {
     /// decide for the quiet ones, whose bits count as much.
     #[inline(always)]
     fn weigh(&mut self, samples: f32, residual: impl Fn(&Group) -> [f32; 8]) -> f32 {
-        const PER_BLOCK: usize = BLOCK / 8;
-        const AROUND: usize = 2;
+        const GROUPS: usize = BLOCK / 8;
+        const NEAR: usize = 2;
         let mut logs = [0f32; 8];
         for (groups, weights) in
-            self.groups.as_chunks::<PER_BLOCK>().0.iter().zip(self.weights.as_chunks_mut::<PER_BLOCK>().0)
+            self.groups.as_chunks::<GROUPS>().0.iter().zip(self.weights.as_chunks_mut::<GROUPS>().0)
         {
             // magnitudes, with those of the edges repeated on each side
-            let mut r = [0f32; BLOCK + 2 * AROUND];
-            for (g, r) in groups.iter().zip(r[AROUND..].as_chunks_mut::<8>().0) {
+            let mut r = [0f32; BLOCK + 2 * NEAR];
+            for (g, r) in groups.iter().zip(r[NEAR..].as_chunks_mut::<8>().0) {
                 *r = residual(g).map(f32::abs);
                 for (sum, r) in logs.iter_mut().zip(r) {
                     *sum += log2(1.0 + *r);
                 }
             }
-            for i in 0..AROUND {
-                r[i] = r[AROUND];
-                r[AROUND + BLOCK + i] = r[AROUND + BLOCK - 1];
+            for i in 0..NEAR {
+                r[i] = r[NEAR];
+                r[NEAR + BLOCK + i] = r[NEAR + BLOCK - 1];
             }
             for (i, w) in weights.as_flattened_mut().iter_mut().enumerate() {
                 let m = ((r[i] + r[i + 1]) + (r[i + 3] + r[i + 4])) + 2.0 * r[i + 2];
@@ -527,9 +545,10 @@ impl Fit {
         }
         let bits = logs.iter().sum::<f32>() / samples;
         // a half of the typical magnitude, times the 6 terms of the sums above
-        let floor = 3.0 * bits.exp2();
+        let floor = 3.0 * exp2(bits);
         for w in self.weights.as_flattened_mut() {
-            *w = 1.0 / (*w + floor * floor);
+            // to the power 1.2, not 1: the passes converge sooner
+            *w = exp2(-1.2 * log2(*w + floor * floor));
         }
         bits
     }
@@ -554,7 +573,7 @@ impl Fit {
             if gain > 0.0 {
                 best = (bits, c);
             }
-            if gain < 1.0 / 512.0 {
+            if gain < 1.0 / 64.0 {
                 break;
             }
         }
@@ -563,14 +582,23 @@ impl Fit {
 
     #[inline(always)]
     fn sums(&self) -> Sums {
+        // as many groups as keep the weighted terms in the first cache
+        const PART: usize = 32;
         let mut sums = [[[0f32; 8]; COEFFICIENTS + 1]; COEFFICIENTS];
-        for (g, w) in self.groups.iter().zip(&self.weights) {
+        let mut weighted = [[0f32; 8]; PART];
+        for (groups, weights) in self.groups.chunks(PART).zip(self.weights.chunks(PART)) {
             for (i, sums) in sums.iter_mut().enumerate() {
-                let x: [f32; 8] = std::array::from_fn(|l| g[i][l] * w[l]);
-                for (sum, y) in sums.iter_mut().zip(g).skip(i) {
-                    for ((sum, &x), &y) in sum.iter_mut().zip(&x).zip(y) {
-                        *sum += x * y;
+                for ((x, g), w) in weighted.iter_mut().zip(groups).zip(weights) {
+                    *x = std::array::from_fn(|l| g[i][l] * w[l]);
+                }
+                for (j, total) in sums.iter_mut().enumerate().skip(i) {
+                    let mut sum = *total;
+                    for (x, g) in weighted.iter().zip(groups) {
+                        for l in 0..8 {
+                            sum[l] += x[l] * g[j][l];
+                        }
                     }
+                    *total = sum;
                 }
             }
         }
@@ -582,6 +610,12 @@ impl Fit {
 #[inline(always)]
 fn log2(x: f32) -> f32 {
     (x.to_bits() as i32 - 1f32.to_bits() as i32) as f32 * (1.0 / (1 << 23) as f32)
+}
+
+/// 2^x for x from -126 to 127, linear between two whole numbers.
+#[inline(always)]
+fn exp2(x: f32) -> f32 {
+    f32::from_bits(((x + 127.0) * (1 << 23) as f32) as u32)
 }
 
 /// Coefficients of a least-squares fit; zeros if there is nothing to fit.
@@ -596,7 +630,7 @@ fn solve(sums: &Sums) -> Coefficients {
         return NONE;
     }
     for (i, a) in a.iter_mut().enumerate() {
-        a[i] += 1e-7 * trace;
+        a[i] += 1e-8 * trace;
     }
     // elimination with partial pivoting
     for col in 0..N {

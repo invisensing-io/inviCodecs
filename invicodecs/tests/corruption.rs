@@ -210,12 +210,15 @@ fn versions() {
         // a newer encoder of the same major version: read
         let (r, info) = with(6, 9);
         assert!(r.unwrap() == decoded, "{name}");
-        assert_eq!(info.unwrap().version.to_string(), "1.9");
-        // a newer major version, codec or format: refused, and said so
+        let major = codec.version().major;
+        assert_eq!(info.unwrap().version.to_string(), format!("{major}.9"));
+        // another major version, a newer codec or format: refused, and said so
         for v in [2, 3, 255] {
+            let v = if v == major { 1 } else { v };
             let (r, info) = with(5, v);
             assert!(matches!(r, Err(Error::UnsupportedVersion(c, w)) if c == codec && w.major == v));
             assert_eq!(r.err(), info.err());
+            let v = v.max(2);
             assert_eq!(with(3, v).0, Err(Error::UnsupportedFormat(v)));
         }
         for v in [0, 3, 255] {
@@ -238,8 +241,8 @@ fn headers() {
             let mut c = chunk.clone();
             c[7] = v;
             let mode = match (codec, v & 15, v >> 4) {
-                (Codec::Raw, 0, _) | (Codec::Phase, 0, 0..=2) => Mode::Predictive,
-                (Codec::Phase, 1, 0..=2) => Mode::Rebased,
+                (Codec::Raw, 0, _) | (Codec::Phase, 0, 0..=1) => Mode::Predictive,
+                (Codec::Phase, 1, 0..=1) => Mode::Rebased,
                 (_, 2, 0) => Mode::Stored,
                 // stored samples have no parameter
                 (_, 2, _) => {
@@ -261,13 +264,13 @@ fn headers() {
             let parameter = if codec == Codec::Raw { read.shift } else { read.extrapolation as u8 };
             assert_eq!((read.mode, parameter), (mode, v >> 4));
             // The body does not go with another mode or parameter, except for
-            // samples that are all zero, which stay so, and for the first two
-            // lines, which do not depend on the extrapolation.
+            // samples that are all zero, which stay so, and for the first line,
+            // which does not depend on the extrapolation.
             seal(&mut c, &decoded);
             let r = Decoders::new().decode(codec, &c, info.samples());
             let same = v == chunk[7]
                 || (mode == info.mode
-                    && (decoded.iter().all(|&b| b == 0) || (codec == Codec::Phase && info.rows <= 2)));
+                    && (decoded.iter().all(|&b| b == 0) || (codec == Codec::Phase && info.rows == 1)));
             assert_eq!(r.is_ok(), same, "{name}, mode byte {v}");
             assert!(r.is_err() || r.unwrap() == decoded);
         }

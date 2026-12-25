@@ -72,7 +72,7 @@ impl fmt::Display for Codec {
 /// Version of a codec, recorded in every chunk.
 ///
 /// A decoder reads every chunk whose `major` it knows, whatever the `minor`,
-/// and refuses a newer `major`.
+/// and refuses the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     /// Changes when older decoders cannot read the chunk.
@@ -106,13 +106,11 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Extrapolation {
-    /// The straight line through the two lines before.
-    #[default]
-    Linear = 0,
     /// The line before.
-    Hold = 1,
+    #[default]
+    Hold = 0,
     /// Zero: the correction does all the work.
-    Zero = 2,
+    Zero = 1,
 }
 
 /// What a chunk header says.
@@ -174,11 +172,12 @@ pub fn chunk_info(chunk: &[u8]) -> Result<ChunkInfo, Error> {
     }
     let codec = Codec::from_id(h[4]).ok_or(Error::UnsupportedCodec(h[4]))?;
     let version = Version { major: h[5], minor: h[6] };
-    if version.major > codec.version().major {
-        return Err(Error::UnsupportedVersion(codec, version));
-    }
     if version.major == 0 {
         return Err(Error::Corrupt("codec version 0"));
+    }
+    // an older one was never released: see `CHANGELOG.md`
+    if version.major != codec.version().major {
+        return Err(Error::UnsupportedVersion(codec, version));
     }
     let unsupported = Err(Error::UnsupportedMode(codec, h[7]));
     let mode = match (h[7] & 15, codec) {
@@ -187,14 +186,13 @@ pub fn chunk_info(chunk: &[u8]) -> Result<ChunkInfo, Error> {
         (2, _) => Mode::Stored,
         _ => return unsupported,
     };
-    let (mut shift, mut extrapolation) = (0, Extrapolation::Linear);
+    let (mut shift, mut extrapolation) = (0, Extrapolation::default());
     match (mode, codec, h[7] >> 4) {
         (Mode::Stored, _, 0) => {}
         (Mode::Stored, ..) => return Err(Error::Corrupt("parameter of a mode that has none")),
         (_, Codec::Raw, v) => shift = v,
         (_, Codec::Phase, 0) => {}
-        (_, Codec::Phase, 1) => extrapolation = Extrapolation::Hold,
-        (_, Codec::Phase, 2) => extrapolation = Extrapolation::Zero,
+        (_, Codec::Phase, 1) => extrapolation = Extrapolation::Zero,
         _ => return unsupported,
     }
     let rows = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;

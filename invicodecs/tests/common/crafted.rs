@@ -21,8 +21,9 @@ pub fn crafted() -> Vec<Crafted> {
         raw("raw-overflow", 0, false, 101),
         raw("raw-overflow-pairs-low-bits", 5, true, 102),
         phase("phase-overflow", false, 0, 103),
-        phase("phase-overflow-hold", false, 1, 104),
-        phase("phase-overflow-rebased-zero", true, 2, 105),
+        phase("phase-overflow-rebased", true, 0, 104),
+        phase("phase-overflow-zero", false, 1, 105),
+        phase("phase-overflow-rebased-zero", true, 1, 106),
     ]
 }
 
@@ -113,7 +114,7 @@ fn crc32c(parts: [&[u8]; 3]) -> u32 {
 }
 
 fn seal(codec: u8, mode: u8, rows: usize, cols: usize, body: &[u8], decoded: &[u8]) -> Vec<u8> {
-    let mut chunk = vec![0x69, 0x56, 0x43, 1, codec, 1, 0, mode];
+    let mut chunk = vec![0x69, 0x56, 0x43, 1, codec, codec, 0, mode];
     chunk.extend((rows as u32).to_le_bytes());
     chunk.extend((cols as u32).to_le_bytes());
     let crc = crc32c([decoded, &chunk, body]);
@@ -282,7 +283,7 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
             *b = base;
         }
     }
-    let c: [f32; 6] = std::array::from_fn(|i| (r.below(3001) as f32 - 1500.0) / if i < 2 { 2048.0 } else { 1024.0 });
+    let c: [f32; 11] = std::array::from_fn(|i| (r.below(3001) as f32 - 1500.0) / if i < 5 { 4096.0 } else { 1024.0 });
     body.extend(c.iter().flat_map(|c| c.to_le_bytes()));
     // two exceptions: a negative zero, then an exact sample
     varint(2, &mut body);
@@ -318,7 +319,7 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
     }
 
     // section 6.5
-    let (mut extrapolations, mut errors, mut corrections, mut sums, mut clamps, mut values) = (0, 0, 0, 0, 0, 0);
+    let (mut errors, mut corrections, mut sums, mut values) = (0, 0, 0, 0);
     let wrap = |v: i64, count: &mut usize| {
         *count += (v != v as i32 as i64) as usize;
         v as i32
@@ -329,28 +330,28 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
         for d in 0..cols {
             let at = t * cols + d;
             let p = match extrapolation {
-                0 if t >= 2 => Some(wrap(2 * k[at - cols] as i64 - k[at - 2 * cols] as i64, &mut extrapolations)),
-                1 if t >= 1 => Some(k[at - cols]),
-                2 => Some(0),
-                _ => None,
+                0 if t >= 1 => Some(k[at - cols]),
+                0 => None,
+                _ => Some(0),
             };
             let prediction = match t {
                 0 if d == first[d] => 0,
                 0 => k[at - 1],
-                1 => k[at - cols],
                 _ => {
                     let before = |back: usize, ok: bool| if ok { e[at - back] } else { 0.0 };
-                    let mut s = c[2] * e[at - cols] + c[3] * before(cols + 1, d > 0);
-                    s += c[4] * before(cols - 1, d + 1 < cols);
-                    s += c[5] * e[at - 2 * cols];
-                    s += c[1] * before(2, d >= first[d] + 2);
-                    s += c[0] * before(1, d > first[d]);
-                    let limit = 1_073_741_824.0;
-                    corrections += (s.abs() > limit) as usize;
-                    let correction = s.clamp(-limit, limit).round_ties_even() as i64;
-                    let sum = wrap(p.unwrap() as i64 + correction, &mut sums);
-                    clamps += (sum.unsigned_abs() > 1 << 29) as usize;
-                    sum.clamp(-(1 << 29), 1 << 29)
+                    let mut s = c[5] * e[at - cols] + c[6] * before(cols + 1, d > 0);
+                    s += c[7] * before(cols - 1, d + 1 < cols);
+                    s += c[8] * before(cols + 2, d > 1);
+                    s += c[9] * before(cols - 2, d + 2 < cols);
+                    s += c[10] * before(2 * cols, t >= 2);
+                    for i in (0..5).rev() {
+                        s += c[i] * before(i + 1, d > first[d] + i);
+                    }
+                    let limit = 2_147_483_648.0;
+                    let fits = (-limit..limit).contains(&s);
+                    corrections += !fits as usize;
+                    let correction = if fits { s.round_ties_even() as i64 } else { -limit as i64 };
+                    wrap(p.unwrap() as i64 + correction, &mut sums)
                 }
             };
             k[at] = wrap(prediction as i64 + unzigzag(u[at]) as i64, &mut values);
@@ -370,13 +371,10 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
     x[777] = -0.0;
     x[777 + 1 + 1000] = f32::NEG_INFINITY;
     let decoded: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut events = vec![("correction", corrections), ("clamp", clamps), ("value", values)];
+    let mut events = vec![("correction", corrections), ("value", values)];
     // From zero, neither the error nor the sum can leave 32 bits.
-    if extrapolation < 2 {
-        events.extend([("error", errors), ("sum", sums)]);
-    }
     if extrapolation == 0 {
-        events.push(("extrapolation", extrapolations));
+        events.extend([("error", errors), ("sum", sums)]);
     }
     if rebased {
         events.push(("base", base_sums));

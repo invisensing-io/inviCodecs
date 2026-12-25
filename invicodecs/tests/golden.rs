@@ -71,7 +71,7 @@ fn the_encoders_write_the_golden_chunks() {
             );
         }
     }
-    assert_eq!(modes.len(), 8, "{modes:?}");
+    assert_eq!(modes.len(), 7, "{modes:?}");
 }
 
 /// The chunks that no encoder writes: see `common/crafted.rs`.

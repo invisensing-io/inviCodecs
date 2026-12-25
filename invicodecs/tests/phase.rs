@@ -101,7 +101,7 @@ fn the_extrapolation_follows_the_signal() {
         drift[i] += drift[i - cols];
     }
     let cases = [
-        (drift, Extrapolation::Linear),
+        (drift, Extrapolation::Hold),
         (restless_phase(rows, cols, 1, 12), Extrapolation::Hold),
         (restless_phase(rows, cols, 0, 12), Extrapolation::Zero),
     ];
