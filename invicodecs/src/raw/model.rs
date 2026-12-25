@@ -31,6 +31,20 @@ pub(crate) const fn base(class: usize) -> u32 {
     if class < 16 { class as u32 } else { (4 | (class as u32 & 3)) << raw_bits(class) }
 }
 
+/// Residuals of the columns whose two low bits are steady: 4 times the class of
+/// the bits above them, plus these two. With 14 bits above, 56 classes.
+pub(crate) const STEADY_CLASSES: usize = 224;
+
+/// Raw bits that follow such a class; the two low bits are not among them.
+pub(crate) const fn steady_raw_bits(class: usize) -> u32 {
+    raw_bits(class >> 2)
+}
+
+/// The residual of such a class whose raw bits are all zero.
+pub(crate) const fn steady_base(class: usize) -> u32 {
+    base(class >> 2) << 2 | (class as u32 & 3)
+}
+
 /// Residuals by pairs: 16 classes each.
 pub(crate) const PAIR_SYMBOLS: usize = 256;
 /// Values of the sum of three bit lengths: above the pair, and on its left.
@@ -81,6 +95,10 @@ mod tests {
             next += 1 << raw_bits(c);
         }
         assert_eq!(next, 1 << 16);
+        for u in 0..1 << 16 {
+            let class = (0..STEADY_CLASSES).rev().find(|&c| c as u32 & 3 == u & 3 && steady_base(c) <= u).unwrap();
+            assert!((u - steady_base(class)) >> 2 < 1 << steady_raw_bits(class));
+        }
         for u in 0..1 << 16 {
             let (c, k) = pair_class(u);
             let (raw, first) = PAIR_CLASSES[c as usize];

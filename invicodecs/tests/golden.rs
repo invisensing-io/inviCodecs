@@ -11,7 +11,7 @@ mod common;
 
 use common::crafted::crafted;
 use common::vectors::{Samples, vectors};
-use invicodecs::{Codec, Extrapolation, Kernel, Mode, chunk_info, phase, raw};
+use invicodecs::{Codec, Extrapolation, HEADER_LEN, Kernel, Mode, chunk_info, phase, raw};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -65,10 +65,20 @@ fn the_encoders_write_the_golden_chunks() {
             assert_eq!(info.mode == Mode::Rebased, v.name.contains("-rebased"), "{}", v.name);
             assert_eq!(
                 info.shift != 0,
-                ["raw-low-bits-zero", "raw-constant", "raw-zeros", "raw-full-scale-low-bits-zero"].contains(&v.name),
+                ["raw-constant", "raw-zeros"].contains(&v.name) || v.name.ends_with("-low-bits-zero"),
                 "{}",
                 v.name
             );
+            // the period of the steady columns, in the body
+            if info.codec == Codec::Raw && info.mode == Mode::Predictive {
+                let period = match v.name {
+                    "raw-steady" | "raw-steady-low-bits-zero" => 1,
+                    "raw-steady-1-in-2" => 2,
+                    "raw-steady-1-in-4" => 4,
+                    _ => 0,
+                };
+                assert_eq!(chunk[HEADER_LEN + 4], period, "{}", v.name);
+            }
         }
     }
     assert_eq!(modes.len(), 7, "{modes:?}");

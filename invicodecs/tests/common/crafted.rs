@@ -18,8 +18,10 @@ pub struct Crafted {
 
 pub fn crafted() -> Vec<Crafted> {
     vec![
-        raw("raw-overflow", 0, false, 101),
-        raw("raw-overflow-pairs-low-bits", 5, true, 102),
+        raw("raw-overflow", 0, false, 0, 101),
+        raw("raw-overflow-pairs-low-bits", 5, true, 0, 102),
+        raw("raw-overflow-steady", 0, false, 1, 107),
+        raw("raw-overflow-steady-1-in-4-low-bits", 2, false, 4, 108),
         phase("phase-overflow", false, 0, 103),
         phase("phase-overflow-rebased", true, 0, 104),
         phase("phase-overflow-zero", false, 1, 105),
@@ -136,7 +138,7 @@ struct Predictor {
     b: Vec<i16>,
 }
 
-fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
+fn raw(name: &'static str, low_bits: u32, pairs: bool, period: usize, seed: u64) -> Crafted {
     const ORDER: usize = 3;
     const RADIUS: usize = 1;
     const SEGMENT: usize = 32;
@@ -144,6 +146,8 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
     let mut r = Random::new(seed);
     let mut body = vec![ORDER as u8, RADIUS as u8 + 1];
     body.extend((SEGMENT as u16).to_le_bytes());
+    body.push(period as u8);
+    let steady = |d: usize| period > 0 && d.is_multiple_of(period);
     let mut predictors = Vec::new();
     for _ in 0..cols.div_ceil(SEGMENT) {
         for taps in [0, 2 * RADIUS + 1] {
@@ -159,15 +163,23 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
         }
     }
 
-    // One code for all contexts, where all symbols are as long.
+    // One code for all contexts, where all symbols are as long, or nearly.
     body.push(1 + pairs as u8);
     let (code, width) = if pairs { (Code::new(vec![8; 256]), 8) } else { (Code::new(vec![6; 64]), 6) };
-    body.extend(code.alone(width));
+    let steady_code = Code::new((0..224).map(|k| if k < 192 { 8 } else { 7 }).collect());
+    if period != 1 {
+        body.extend(code.alone(width));
+    }
+    if period != 0 {
+        body.extend(steady_code.alone(8));
+    }
 
     let u: Vec<u32> = (0..rows * cols).map(|_| any_size(&mut r, 16)).collect();
     let mut streams = Vec::new();
     for i in 0..32 {
-        let (from, to) = (i * cols / 32, (i + 1) * cols / 32);
+        let unit = period.max(1);
+        let (from, to) = (i * (cols / unit) / 32 * unit, (i + 1) * (cols / unit) / 32 * unit);
+        let to = if i == 31 { cols } else { to };
         let mut bits = Bits::default();
         for t in 0..rows {
             let line = &u[t * cols + from..t * cols + to];
@@ -180,14 +192,14 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
                     bits.put(w2 as u64, n2);
                 }
             } else {
-                for &u in line {
-                    if u < 16 {
-                        code.put(u as usize, &mut bits);
+                for (d, &u) in (from..).zip(line) {
+                    let (k, n, w) = class(if steady(d) { u >> 2 } else { u });
+                    if steady(d) {
+                        steady_code.put(4 * k + (u % 4) as usize, &mut bits);
                     } else {
-                        let s = bit_length(u);
-                        code.put((16 + 4 * (s - 5) + (u >> (s - 3) & 3)) as usize, &mut bits);
-                        bits.put((u & ((1 << (s - 3)) - 1)) as u64, s - 3);
+                        code.put(k, &mut bits);
                     }
+                    bits.put(w as u64, n);
                 }
             }
         }
@@ -198,7 +210,7 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
     // section 5.3
     let (low, high) = (-32768i64 >> low_bits, 32767i64 >> low_bits);
     let starts: Vec<usize> = (0..16).map(|b| b * (rows / 16) + b.min(rows % 16)).collect();
-    let (mut sums, mut clamps, mut values) = (0, 0, 0);
+    let (mut sums, mut clamps, mut values, mut jumps) = (0, 0, 0, 0);
     let mut v = vec![0i64; rows * cols];
     for t in 0..rows {
         let start = starts.contains(&t);
@@ -227,7 +239,17 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
             } else {
                 v[at - cols]
             };
-            let value = prediction + unzigzag(u[at]) as i16 as i64;
+            let value = if steady(d) {
+                let left = if d > 0 { v[at - period] } else { 0 };
+                let above = if start { 0 } else { v[at - cols] };
+                let low_two = (left & 1 | above & 2) ^ (u[at] % 4) as i64;
+                // the number the nearest to the prediction with these two bits
+                let nearest = (prediction - 1..prediction + 3).find(|v| v & 3 == low_two).unwrap();
+                jumps += (nearest > high) as usize;
+                nearest + 4 * unzigzag(u[at] >> 2) as i64
+            } else {
+                prediction + unzigzag(u[at]) as i16 as i64
+            };
             values += (value != value as i16 as i64) as usize;
             v[at] = value as i16 as i64;
         }
@@ -237,8 +259,20 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
         name,
         chunk: seal(1, (low_bits << 4) as u8, rows, cols, &body, &decoded),
         decoded,
-        events: vec![("sum", sums), ("clamp", clamps), ("value", values)],
+        events: [("sum", sums), ("clamp", clamps), ("value", values), ("nearest number", jumps)]
+            .into_iter()
+            .take(if period > 0 { 4 } else { 3 })
+            .collect(),
     }
+}
+
+/// Class, number of raw bits and raw bits of a residual alone.
+fn class(u: u32) -> (usize, u32, u32) {
+    if u < 16 {
+        return (u as usize, 0, 0);
+    }
+    let n = bit_length(u) - 3;
+    ((4 * n + 4 + (u >> n)) as usize, n, u & ((1 << n) - 1))
 }
 
 /// Class, number of raw bits and raw bits of a residual in a pair.

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Random, SHAPES, raw};
+use common::{Random, SHAPES, raw, steady};
 use invicodecs::raw::{Decoder, Encoder, Params, VERSION};
 use invicodecs::{ChunkInfo, Codec, Error, HEADER_LEN, Kernel, Mode, chunk_info};
 
@@ -81,6 +81,28 @@ fn small_residuals_go_by_pairs() {
         x[rows * cols / 2] = i16::MIN;
         round_trip(&x, rows, cols);
     }
+}
+
+#[test]
+fn steady_low_bits_take_less_room() {
+    let (rows, cols) = (128, 1024);
+    let free = raw(rows, cols, 6000, 5);
+    let (_, chunk) = round_trip(&free, rows, cols);
+    let without = chunk.len();
+    for period in [1, 2, 4] {
+        let (_, chunk) = round_trip(&steady(rows, cols, 6000, period, 5), rows, cols);
+        // about a bit less for each of these columns
+        assert!(chunk.len() < without - rows * cols / 8 / period, "period {period}: {} of {without}", chunk.len());
+        for (rows, cols) in SHAPES {
+            round_trip(&steady(rows, cols, 6000, period, 6), rows, cols);
+        }
+        for cols in 1..150 {
+            round_trip(&steady(19, cols, 6000, period, 7), 19, cols);
+        }
+    }
+    // low bits that would pay, in residuals too small for them
+    let quiet: Vec<i16> = free.iter().map(|&v| (v & 0x400) >> 8).collect();
+    round_trip(&quiet, rows, cols);
 }
 
 #[test]

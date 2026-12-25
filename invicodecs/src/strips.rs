@@ -12,13 +12,28 @@ pub(crate) const LANES: usize = 8;
 pub(crate) struct Strips {
     /// First column of every strip, then `n`.
     pub start: [usize; STRIPS + 1],
-    /// Columns of the widest strips; the others have one less.
+    /// Columns of the widest strips. The last strip that has columns is one of
+    /// them.
     pub width: usize,
+    /// Columns that every strip has.
+    pub common: usize,
 }
 
 impl Strips {
     pub(crate) fn new(n: usize) -> Strips {
-        Strips { start: std::array::from_fn(|i| i * n / STRIPS), width: n.div_ceil(STRIPS) }
+        Strips::aligned(n, 1)
+    }
+
+    /// Strips that all start at a multiple of `unit`; the columns after the
+    /// last multiple go to the last strip.
+    pub(crate) fn aligned(n: usize, unit: usize) -> Strips {
+        let units = n / unit;
+        let mut start: [usize; STRIPS + 1] = std::array::from_fn(|i| i * units / STRIPS * unit);
+        start[STRIPS] = n;
+        let widths = || start.windows(2).map(|w| w[1] - w[0]);
+        let (width, common) = (widths().max().unwrap_or(0), widths().min().unwrap_or(0));
+        debug_assert_eq!(n - start[STRIPS - 1], width);
+        Strips { start, width, common }
     }
 
     pub(crate) fn columns(&self, strip: usize) -> std::ops::Range<usize> {

@@ -17,8 +17,7 @@ use crate::crc32c::{self, Crc32c};
 use crate::kernel::{Isa, Kernel, dispatched};
 use crate::strips::{STRIPS, Strips};
 use crate::{Error, MAX_SAMPLES};
-use model::{CLASSES, SUMS};
-use predict::{BANDS, Lanes, PAD};
+use predict::{BANDS, Lanes, PAD, Steady};
 
 /// Version of inviCodec Raw this library writes.
 pub const VERSION: Version = Version { major: 2, minor: 0 };
@@ -170,10 +169,39 @@ fn band_starts(rows: usize) -> [usize; BANDS + 1] {
     std::array::from_fn(|b| b * q + b.min(r))
 }
 
-/// Whether a chunk of this shape can be coded: the decoder keeps one value
-/// per lane and step, which narrow chunks waste.
-fn codable(rows: usize, cols: usize) -> bool {
-    rows.checked_mul(cols.div_ceil(STRIPS) * STRIPS).is_some_and(|n| n <= MAX_SAMPLES)
+/// The strips of a chunk, if it can be coded: the decoder keeps one value per
+/// lane and step, which narrow chunks waste.
+fn strips(rows: usize, cols: usize, steady: Steady) -> Option<Strips> {
+    let strips = Strips::aligned(cols, steady.period.max(1));
+    rows.checked_mul(strips.width * STRIPS).is_some_and(|n| n <= MAX_SAMPLES).then_some(strips)
+}
+
+/// The columns of `x` whose two low bits are steady enough to be worth
+/// coding apart, judged on 8 lines.
+#[inline(always)]
+fn find_steady(x: &[i16], rows: usize, n: usize, shift: u32) -> Steady {
+    let mut best = (0.0, Steady { period: 0 });
+    for &period in &Steady::PERIODS[1..] {
+        let (mut same, mut count) = (0u32, 0u32);
+        for t in (1..rows).step_by((rows / 8).max(1)) {
+            let (above, line) = x[(t - 1) * n..(t + 1) * n].split_at(n);
+            let mut before = line[0] >> shift;
+            for (&v, &up) in line.iter().zip(above).step_by(period).skip(1) {
+                let v = v >> shift;
+                same += u32::from(predict::steady_residual(v, 0, before, up >> shift) & 3 == 0);
+                count += 1;
+                before = v;
+            }
+        }
+        // Bits drawn at random are the expected ones once in 4. The bits
+        // saved for a column grow about as the square of what is above.
+        let excess = 4.0 * same as f64 / count.max(1) as f64 - 1.0;
+        let gain = excess * excess / period as f64;
+        if excess > 1.0 && gain > best.0 && strips(rows, n, Steady { period }).is_some() {
+            best = (gain, Steady { period });
+        }
+    }
+    best.1
 }
 
 /// Compresses chunks, reusing its buffers from one to the next.
@@ -228,10 +256,11 @@ impl Encoder {
             cols,
         };
         chunk::begin(out);
-        if codable(rows, cols) {
+        let codable = strips(rows, cols, Steady { period: 0 }).is_some();
+        if codable {
             info.shift = encode_body(kernel, self, samples, rows, cols, out) as u8;
         }
-        if !codable(rows, cols) || !chunk::worth_coding(out.len() - chunk::HEADER_LEN, bytes.len()) {
+        if !codable || !chunk::worth_coding(out.len() - chunk::HEADER_LEN, bytes.len()) {
             info.shift = 0;
             info.mode = Mode::Stored;
             chunk::store(out, bytes);
@@ -254,7 +283,6 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
     let Params { order, radius } = e.params;
     // The low bits that are zero in every sample.
     let shift = x.iter().fold(0, |a, &v| a | v).trailing_zeros().min(15);
-    let range = SampleRange::new(shift);
     // Up to 16 lines, every line is the first of its band.
     let radius = radius.filter(|_| rows > BANDS);
     let segment = e.params.segment(rows);
@@ -263,6 +291,8 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
     out.push(order as u8);
     out.push(radius.map_or(0, |j| j as u8 + 1));
     out.extend_from_slice(&(segment as u16).to_le_bytes());
+    let period_at = out.len();
+    out.push(0);
     let segments = n.div_ceil(segment);
     for s in 0..segments {
         e.starts.write(s, out);
@@ -271,7 +301,35 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
         }
     }
 
-    let strips = Strips::new(n);
+    let steady = find_steady(x, rows, n, shift);
+    out[period_at] = steady.period as u8;
+    if !encode_residuals::<K>(e, x, rows, n, shift, radius, segment, steady, out) {
+        out[period_at] = 0;
+        encode_residuals::<K>(e, x, rows, n, shift, radius, segment, Steady { period: 0 }, out);
+    }
+    shift
+}
+
+/// Writes the codes and the streams; nothing, and returns false, if the chunk
+/// is better without steady columns.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn encode_residuals<K: Isa>(
+    e: &mut Encoder,
+    x: &[i16],
+    rows: usize,
+    n: usize,
+    shift: u32,
+    radius: Option<usize>,
+    segment: usize,
+    steady: Steady,
+    out: &mut Vec<u8>,
+) -> bool {
+    let order = e.params.order;
+    let range = SampleRange::new(shift);
+    let segments = n.div_ceil(segment);
+    let strips = strips(rows, n, steady).expect("a shape that was checked");
+    let keys = if steady.period == 0 { entropy::STEADY_KEYS } else { entropy::KEYS };
     for line in [&mut e.cur, &mut e.prev] {
         line.clear();
         line.resize(n + 2 * PAD, 0);
@@ -282,7 +340,7 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
     e.lengths_up.resize(n, 0);
     e.symbols.resize(rows * n, 0);
     e.counts.clear();
-    e.counts.resize(4 * entropy::KEYS, 0);
+    e.counts.resize(4 * keys, 0);
     let bands = band_starts(rows);
     let edge = order.min(n);
     let mut band = 0;
@@ -300,7 +358,8 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
         let set = if first || radius.is_none() { &e.starts } else { &e.fulls };
         for s in 0..segments {
             let (a, b) = (s * segment, ((s + 1) * segment).min(n));
-            predict::residuals::<K>(&e.cur, &e.prev, a, b, &set.get(s, order), range, &mut e.residuals);
+            let p = set.get(s, order);
+            predict::residuals::<K>(&e.cur, &e.prev, a, b, &p, range, steady, !first, &mut e.residuals);
         }
         // the first columns: from the column before; column 0, from the line
         for d in 0..edge {
@@ -309,15 +368,20 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
                 0 => e.prev[PAD],
                 _ => e.cur[PAD + d - 1],
             };
-            let r = e.cur[PAD + d] as i32 - predicted as i32;
-            e.residuals[d] = predict::zigzag(r);
+            let v = e.cur[PAD + d];
+            e.residuals[d] = if steady.has(d) {
+                let above = if first { 0 } else { e.prev[PAD + d] };
+                predict::steady_residual(v, predicted, e.cur[PAD + d - steady.period], above)
+            } else {
+                predict::zigzag(v as i32 - predicted as i32)
+            };
         }
         let line = &mut e.symbols[t * n..(t + 1) * n];
-        predict::symbols::<K>(&e.residuals[..n], &e.lengths_up[..n], &strips, &mut e.lengths[..n], line);
+        predict::symbols::<K>(&e.residuals[..n], &e.lengths_up[..n], &strips, steady, &mut e.lengths[..n], line);
         // four counters in turn: equal neighbours do not wait for each other
-        let (c0, rest) = e.counts.split_at_mut(entropy::KEYS);
-        let (c1, rest) = rest.split_at_mut(entropy::KEYS);
-        let (c2, c3) = rest.split_at_mut(entropy::KEYS);
+        let (c0, rest) = e.counts.split_at_mut(keys);
+        let (c1, rest) = rest.split_at_mut(keys);
+        let (c2, c3) = rest.split_at_mut(keys);
         let mut quads = line.chunks_exact(4);
         for q in &mut quads {
             c0[(q[0] >> entropy::KEY_SHIFT) as usize] += 1;
@@ -331,11 +395,13 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
         std::mem::swap(&mut e.lengths, &mut e.lengths_up);
     }
 
-    let count = |key: usize| -> u32 { (0..4).map(|i| e.counts[i * entropy::KEYS + key]).sum() };
-    let counts: Vec<[u32; CLASSES]> =
-        (0..SUMS).map(|sum| std::array::from_fn(|class| count(sum * CLASSES + class))).collect();
-    e.writer.write::<K>(&e.symbols, &counts, rows, &strips, out);
-    shift
+    let (counts, others) = e.counts.split_at_mut(keys);
+    for others in others.chunks_exact(keys) {
+        for (c, o) in counts.iter_mut().zip(others) {
+            *c += o;
+        }
+    }
+    e.writer.write::<K>(&e.symbols, counts, rows, &strips, steady, out)
 }
 
 /// Decompresses chunks, reusing its buffers from one to the next.
@@ -395,9 +461,6 @@ dispatched! {
 #[inline(always)]
 fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out: &mut [i16]) -> Result<(), Error> {
     let (rows, n) = (info.rows, info.cols);
-    if !codable(rows, n) {
-        return Err(Error::Corrupt("chunk too narrow for this mode"));
-    }
     let mut r = Bytes::new(body);
     let order = r.u8()? as usize;
     let radius = (r.u8()? as usize).checked_sub(1);
@@ -406,6 +469,11 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
     if segment == 0 {
         return Err(Error::Corrupt("segments without columns"));
     }
+    let steady = Steady { period: r.u8()? as usize };
+    if !Steady::PERIODS.contains(&steady.period) {
+        return Err(Error::Corrupt("period of the steady columns"));
+    }
+    let strips = strips(rows, n, steady).ok_or(Error::Corrupt("chunk too narrow for this mode"))?;
     let segments = n.div_ceil(segment);
     d.starts.reset(order);
     d.fulls.reset(order + params.time_taps());
@@ -415,8 +483,7 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
             d.fulls.read(&mut r)?;
         }
     }
-    let strips = Strips::new(n);
-    d.reader.begin(&mut r, &strips)?;
+    d.reader.begin(&mut r, &strips, steady)?;
     if !r.is_empty() {
         return Err(Error::Corrupt("extra bytes"));
     }
@@ -445,14 +512,13 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
                 0 => d.prev[PAD],
                 _ => d.cur[PAD + c - 1],
             };
-            let r = &d.line[c];
-            d.cur[PAD + c] = std::array::from_fn(|b| before[b].wrapping_add(r[b]));
+            d.cur[PAD + c] = predict::samples(&d.line[c], &before, &d.cur, &d.prev, c, steady);
         }
         let set = if i == 0 || radius.is_none() { &d.starts } else { &d.fulls };
         for s in 0..segments {
             let (a, b) = ((s * segment).max(edge), ((s + 1) * segment).min(n));
             if a < b {
-                predict::rebuild::<K>(&mut d.cur, &d.prev, &d.line, a, b, &set.get(s, order), range);
+                predict::rebuild::<K>(&mut d.cur, &d.prev, &d.line, a, b, &set.get(s, order), range, steady);
             }
         }
         predict::scatter_bands::<K>(&d.cur[PAD..PAD + n], &at, alive, shift, out);

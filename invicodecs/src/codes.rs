@@ -157,7 +157,7 @@ impl<const CONTEXTS: usize, const N: usize> Codes<CONTEXTS, N> {
         .ok_or(Error::Corrupt("codes"))
     }
 
-    /// For every (context, symbol): the code, its length from bit 16 up, and
+    /// Adds to `out`, for every (context, symbol): the code, its length from bit 16 up, and
     /// from bit 24 up that length and the number of raw bits of the symbol.
     pub(crate) fn expand(&self, raw_bits: impl Fn(u32) -> u32, out: &mut Vec<u32>) {
         let codes: Vec<[u32; N]> = self
@@ -171,7 +171,6 @@ impl<const CONTEXTS: usize, const N: usize> Codes<CONTEXTS, N> {
                 })
             })
             .collect();
-        out.clear();
         for &table in &self.map {
             out.extend_from_slice(&codes[table as usize]);
         }

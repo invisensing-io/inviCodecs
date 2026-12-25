@@ -1,6 +1,6 @@
 //! The golden vectors: small chunks that take every path of the format.
 
-use super::{Random, phase, phase_units, raw, restless_phase};
+use super::{Random, phase, phase_units, raw, restless_phase, steady};
 use invicodecs::raw::Params;
 
 pub enum Samples {
@@ -30,6 +30,10 @@ pub fn vectors() -> Vec<Vector> {
         ints("raw-several-segments", 200, 100, raw(200, 100, 6000, 2)),
         ints("raw-few-lines", 9, 150, raw(9, 150, 3000, 3)),
         ints("raw-low-bits-zero", 35, 97, raw(35, 97, 500, 4).iter().map(|&v| v << 4).collect()),
+        ints("raw-steady", 40, 210, steady(40, 210, 6000, 1, 22)),
+        ints("raw-steady-1-in-2", 50, 220, steady(50, 220, 9000, 2, 23)),
+        ints("raw-steady-1-in-4", 60, 309, steady(60, 309, 9000, 4, 24)),
+        ints("raw-steady-low-bits-zero", 40, 210, steady(40, 210, 1200, 1, 25).iter().map(|&v| v << 3).collect()),
         ints("raw-constant", 20, 40, vec![-1234; 800]),
         ints("raw-stored", 6, 50, (0..300).map(|_| r.next() as i16).collect()),
     ];

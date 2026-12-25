@@ -173,10 +173,16 @@ static Huffman codes, in 32 bit streams.
 - **Segments.** `S` consecutive columns share their predictors: segment `s`
   covers the columns `s S` to `min((s + 1) S, cols) - 1`. There are
   `ceil(cols / S)` segments.
-- **Strips.** For the entropy coder, the columns form 32 strips: strip `i`
-  covers the columns `i cols / 32` to `(i + 1) cols / 32 - 1` (divisions
-  rounded down). With less than 32 columns, some strips are empty. The width of
-  the widest strips is `W = ceil(cols / 32)`; the others have `W - 1` columns.
+- **Steady columns.** A chunk may have a period `G`: 1, 2 or 4. The columns
+  whose number is a multiple of `G` are then *steady*: their two low bits hardly
+  change from one to the next, and are coded apart. `G = 0` means that there are
+  none.
+- **Strips.** For the entropy coder, the columns form 32 strips. With
+  `g = max(G, 1)` and `n = cols / g`, strip `i` starts at the column
+  `g (i n / 32)` (divisions rounded down) and ends where the next one starts;
+  the last strip ends with the line. So every strip starts with a steady column,
+  if there are any. Some strips may be empty. `W` is the number of columns of the
+  last strip, which no other exceeds.
 
 This mode requires `rows * 32 * W <= 2^28`; a chunk of another shape is stored.
 
@@ -187,8 +193,9 @@ This mode requires `rows * 32 * W <= 2^28`; a chunk of another shape is stored.
 | `P` | u8 | columns before the sample used by the predictors, 0 to 32 |
 | `J1` | u8 | 0 to 9. 0: the predictors do not use the line before; else `J = J1 - 1` (0 to 8) |
 | `S` | u16 | columns of a segment, 1 or more |
+| `G` | u8 | period of the steady columns: 0, 1, 2 or 4 |
 | predictors | | for each segment: a *start* predictor, then, if `J1` is not 0, a *full* predictor |
-| `N` | u8 | residuals per symbol, 1 or 2 (section 5.4) |
+| `N` | u8 | residuals per symbol: 1, or 2 if `G = 0` (section 5.4) |
 | codes | | section 5.4 |
 | 32 streams | | section 5.5 |
 
@@ -226,6 +233,20 @@ and the result is not clamped. The prediction is:
   The second line of the sum is for the full predictor only. A column outside
   the line (`d + J >= cols`, or `d - J < 0`) counts as 0.
 
+**In a steady column**, the residual says in turn how the two low bits differ
+from the expected ones, and how many steps of 4 there are from the prediction to
+the value. The entropy coder gives a number `u` below 2^16 (section 5.4), and
+
+    expected = (v[t][d-G] and 1) + (v[t-1][d] and 2)
+    low      = expected xor (u mod 4)                       (0 to 3)
+    nearest  = the number among prediction - 1 to prediction + 2 whose two low bits are low
+    v[t][d]  = nearest + 4 * unzigzag(u / 4)                (wrapping, 16 bits)
+
+`v[t][d-G]` counts as 0 for the column 0, and `v[t-1][d]` on the first line of a
+band. The prediction is the same as for the other columns. As a negative number
+`x` has the low bits of `x mod 2^16`, `nearest` is `y - ((y - low) and 3)` with
+`y = prediction + 2`.
+
 ### 5.4 Symbols and codes
 
 The zig-zagged residual `u` is taken modulo 2^16, like the samples: the residual
@@ -240,6 +261,9 @@ is a signed 16-bit number, and `u` is below 2^16. It is a *class* and raw bits.
 
 There are 64 classes. A class `k >= 16` thus has `n = (k - 16) / 4 + 2` raw bits
 `w`, and stands for `u = ((4 + (k mod 4)) << n) + w`.
+
+In a steady column, the symbol is `4 k + (u mod 4)`, where `k` is the class of
+`u / 4` (rounded down); the raw bits are those of `u / 4`. There are 224 symbols.
 
 **Two residuals per symbol** (`N = 2`), for residuals so small that a code of a
 whole number of bits for each would waste some. In each strip, the columns go by
@@ -271,8 +295,16 @@ pair) of line `t`:
   `bitlen(u[t-1][d])`;
 - where a pair has no second column, `bitlen(u[t-1][d+1])` counts as 0.
 
-The codes are written as described in section 6.6, with 33 contexts and symbols
-of 6 bits if `N = 1`, 49 contexts and symbols of 8 bits if `N = 2`.
+The codes are written as described in section 6.6:
+
+| Codes | Contexts | Symbols | Bits of a symbol (`q`) |
+|---|---|---|---|
+| `N = 1`, columns that are not steady; absent if `G = 1` | 33 | 64 | 6 |
+| `N = 1`, steady columns; absent if `G = 0` | 33 | 224 | 8 |
+| `N = 2` | 49 | 256 | 8 |
+
+Where both of the first two are there, they come in this order, each with its
+number of codes and its own bit stream.
 
 ### 5.5 Streams
 
@@ -535,6 +567,12 @@ merging saves the most bits, or costs the least, table included, are merged,
 until there are 16 codes or less and no merging saves anything. Pairs are tried
 when the residuals would take less than 4 bits each one by one, and kept if they
 take less.
+
+The period `G` is the one that saves the most, as judged on 8 lines: a column has
+the expected low bits half of the time or more, where random ones would be right
+once in 4. Some digitisers give such samples, in every column or in one of 4:
+most of the time, the two low bits stay the same along the line. A chunk that
+would take less than 4 bits per residual is coded again without steady columns.
 
 **inviCodec Phase.** The coefficients are a weighted least-squares fit on a
 sample of the chunk: 1000 to 3000 samples, in blocks of 32 columns spread over

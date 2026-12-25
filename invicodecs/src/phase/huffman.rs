@@ -145,6 +145,7 @@ impl Writer {
         }
         let codes = Codes::<CONTEXTS, SYMBOLS>::new(counts.as_chunks().0);
         codes.write(out);
+        self.codes.clear();
         codes.expand(raw_bits, &mut self.codes);
         assert!(self.codes.len() == KEYS);
 

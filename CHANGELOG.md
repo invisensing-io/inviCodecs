@@ -8,10 +8,12 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 ### inviCodec Raw
 
 - **2.0** (unreleased): int16, lossless. Least-squares predictor on the line and
-  the line before, Huffman codes by context, for one residual or for two, 32 bit
-  streams, low bits that are always zero left out.
-- 1.0 (never released): the table of the codes and the lengths of the streams
-  took 100 bytes more.
+  the line before. Huffman codes for one residual, chosen by the sizes above
+  and on the left, or for two. 32 bit streams. Low bits
+  that are always zero left out; two low bits that seldom change along the line
+  coded apart, in every column or in one of 2 or 4.
+- 1.0 (never released): no steady low bits; the tables took
+  100 bytes more.
 
 ### inviCodec Phase
 
