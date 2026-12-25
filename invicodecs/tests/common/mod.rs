@@ -62,15 +62,15 @@ pub fn raw(rows: usize, cols: usize, amplitude: i64, seed: u64) -> Vec<i16> {
     out
 }
 
-/// [`raw`], where the two low bits of the columns multiple of `period` seldom
+/// [`raw`], where the two low bits of the columns `first`, `first + period`... seldom
 /// change: the lowest along the line, the other from line to line.
-pub fn steady(rows: usize, cols: usize, amplitude: i64, period: usize, seed: u64) -> Vec<i16> {
+pub fn steady(rows: usize, cols: usize, amplitude: i64, (period, first): (usize, usize), seed: u64) -> Vec<i16> {
     let mut r = Random::new(seed + 1000);
     let mut x = raw(rows, cols, amplitude, seed);
     let mut second: Vec<i16> = (0..cols).map(|d| if d / 24 % 5 == 3 { 2 } else { 0 }).collect();
     for line in x.chunks_mut(cols) {
         let mut lowest = r.below(2) as i16;
-        for (v, second) in line.iter_mut().zip(&mut second).step_by(period) {
+        for (v, second) in line.iter_mut().zip(&mut second).skip(first).step_by(period) {
             lowest ^= i16::from(r.below(8) == 0);
             *second ^= 2 * i16::from(r.below(100) == 0);
             *v = *v & !3 | *second | lowest;

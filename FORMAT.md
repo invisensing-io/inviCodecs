@@ -174,15 +174,17 @@ static Huffman codes, in 32 bit streams.
   covers the columns `s S` to `min((s + 1) S, cols) - 1`. There are
   `ceil(cols / S)` segments.
 - **Steady columns.** A chunk may have a period `G`: 1, 2 or 4. The columns
-  whose number is a multiple of `G` are then *steady*: their two low bits hardly
-  change from one to the next, and are coded apart. `G = 0` means that there are
-  none.
-- **Strips.** For the entropy coder, the columns form 32 strips. With
-  `g = max(G, 1)` and `n = cols / g`, strip `i` starts at the column
-  `g (i n / 32)` (divisions rounded down) and ends where the next one starts;
-  the last strip ends with the line. So every strip starts with a steady column,
-  if there are any. Some strips may be empty. `W` is the number of columns of the
-  last strip, which no other exceeds.
+  `F`, `F + G`, `F + 2 G`..., with `F < G`, are then *steady*: their two low bits
+  hardly change from one to the next, and are coded apart. `G = 0` means that
+  there are none; `F` is then 0.
+- **Strips.** For the entropy coder, the columns form 32 strips. Without steady
+  columns, strip `i` starts at the column `i cols / 32` (rounded down). With
+  them, every strip but the first starts at a steady column: with `o = 0` if
+  `F = 0`, else `o = G - F`, and `n = (cols + o) / G` (rounded down), which must
+  be 32 or more, strip `i` starts at the column `G (i n / 32) - o`, or 0 for
+  `i = 0`. A strip ends where the next one starts, and the last one with the
+  line. With less than 32 columns, some strips are empty. `W` is the number of
+  columns of the last strip, which no other exceeds.
 
 This mode requires `rows * 32 * W <= 2^28`; a chunk of another shape is stored.
 
@@ -193,7 +195,7 @@ This mode requires `rows * 32 * W <= 2^28`; a chunk of another shape is stored.
 | `P` | u8 | columns before the sample used by the predictors, 0 to 32 |
 | `J1` | u8 | 0 to 9. 0: the predictors do not use the line before; else `J = J1 - 1` (0 to 8) |
 | `S` | u16 | columns of a segment, 1 or more |
-| `G` | u8 | period of the steady columns: 0, 1, 2 or 4 |
+| `G + F` | u8 | steady columns: 0 for none; `G` is the largest power of two in the byte, `F` the rest. 8 or more is an error |
 | predictors | | for each segment: a *start* predictor, then, if `J1` is not 0, a *full* predictor |
 | `N` | u8 | residuals per symbol: 1, or 2 if `G = 0` (section 5.4) |
 | codes | | section 5.4 |
@@ -242,7 +244,7 @@ the value. The entropy coder gives a number `u` below 2^16 (section 5.4), and
     nearest  = the number among prediction - 1 to prediction + 2 whose two low bits are low
     v[t][d]  = nearest + 4 * unzigzag(u / 4)                (wrapping, 16 bits)
 
-`v[t][d-G]` counts as 0 for the column 0, and `v[t-1][d]` on the first line of a
+`v[t][d-G]` counts as 0 if `d < G`, and `v[t-1][d]` on the first line of a
 band. The prediction is the same as for the other columns. As a negative number
 `x` has the low bits of `x mod 2^16`, `nearest` is `y - ((y - low) and 3)` with
 `y = prediction + 2`.
@@ -431,8 +433,9 @@ others; the values of the list replace the samples at the end.
 
   `float32()` rounds to the nearest, ties to even. `e` is 0 on the lines before
   the one of the last column of the table, and outside the columns of the chunk;
-  the strips of section 6.7 do not matter here. So on line 0, `e` is 0 with *hold* and `k[0][d]` with *zero*; the prediction of
-  line 0 itself is the one above, whatever the extrapolation. Then
+  the strips of section 6.7 do not matter here. So on line 0, `e` is 0 with
+  *hold* and `float32(k[0][d])` with *zero*; the prediction of line 0 itself is
+  the one above, whatever the extrapolation. Then
 
       s = c[5] e[t-1][d] + c[6] e[t-1][d-1]
       s = s + c[7] e[t-1][d+1]
@@ -453,8 +456,9 @@ nearest (ties to even), in the order written, without fused multiply-add and
 without excess precision. Any other way gives other predictions, and wrong
 samples. (Each prediction needs the sample before it on the line, but no sample
 of the line before beyond the column `d + 2`: a decoder can rebuild several lines
-side by side, each a few columns behind the one before. Flushing subnormal numbers to zero makes no difference: a term that
-small never changes a sum that is rounded to an integer.)
+side by side, each a few columns behind the one before. Flushing subnormal
+numbers to zero makes no difference: a term that small never changes a sum that
+is rounded to an integer.)
 
 ### 6.6 Symbols and codes
 
@@ -489,8 +493,9 @@ one bit stream, here with 64 contexts and symbols of 6 bits (`q = 6`); section
 | Field | Type | Value |
 |---|---|---|
 | number of codes | 4 bits | the number, 1 to 16, minus 1 |
-| for each code: contexts | 6 bits | how many contexts take it, minus 1; not written for the last code |
-| lengths | | see below |
+| for each code, one after the other: | | |
+| contexts | 6 bits | how many contexts take it, minus 1; not written for the last code |
+| lengths | | the lengths of this code: see below |
 
 The first code is the one of the first contexts, from 0 on; the second code, of
 those that follow, and so on. The last code takes all the contexts that are
@@ -515,8 +520,8 @@ first).
 
 ### 6.7 Streams
 
-The columns form the 32 strips of section 5.1, whatever the width of the chunk.
-There is one stream per strip, written with their lengths as in section 5.5.
+The columns form 32 strips, as in section 5.1 without steady columns, whatever
+the width of the chunk. There is one stream per strip, written with their lengths as in section 5.5.
 
 The stream of a strip holds its residuals, line after line, column after column:
 for each, its code, then its raw bits, at most 41 bits in all. A strip without
@@ -582,10 +587,11 @@ until there are 16 codes or less and no merging saves anything. Pairs are tried
 when the residuals would take less than 4 bits each one by one, and kept if they
 take less.
 
-The period `G` is the one that saves the most, as judged on 8 lines: a column has
+`G` and `F` are the ones that save the most, as judged on 8 lines: a column has
 the expected low bits half of the time or more, where random ones would be right
 once in 4. Some digitisers give such samples, in every column or in one of 4:
-most of the time, the two low bits stay the same along the line. A chunk that
+most of the time, the two low bits stay the same along the line. `F` depends on
+where the recording starts to keep the columns. A chunk that
 would take less than 4 bits per residual is coded again without steady columns.
 
 **inviCodec Phase.** The coefficients are a weighted least-squares fit on a

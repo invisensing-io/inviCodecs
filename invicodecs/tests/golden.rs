@@ -69,15 +69,15 @@ fn the_encoders_write_the_golden_chunks() {
                 "{}",
                 v.name
             );
-            // the period of the steady columns, in the body
+            // the steady columns, in the body
             if info.codec == Codec::Raw && info.mode == Mode::Predictive {
-                let period = match v.name {
+                let steady = match v.name {
                     "raw-steady" | "raw-steady-low-bits-zero" => 1,
-                    "raw-steady-1-in-2" => 2,
+                    "raw-steady-1-in-2" => 3,
                     "raw-steady-1-in-4" => 4,
                     _ => 0,
                 };
-                assert_eq!(chunk[HEADER_LEN + 4], period, "{}", v.name);
+                assert_eq!(chunk[HEADER_LEN + 4], steady, "{}", v.name);
             }
         }
     }

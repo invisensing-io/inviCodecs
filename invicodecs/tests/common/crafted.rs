@@ -18,10 +18,10 @@ pub struct Crafted {
 
 pub fn crafted() -> Vec<Crafted> {
     vec![
-        raw("raw-overflow", 0, false, 0, 101),
-        raw("raw-overflow-pairs-low-bits", 5, true, 0, 102),
-        raw("raw-overflow-steady", 0, false, 1, 107),
-        raw("raw-overflow-steady-1-in-4-low-bits", 2, false, 4, 108),
+        raw("raw-overflow", 0, false, (0, 0), 101),
+        raw("raw-overflow-pairs-low-bits", 5, true, (0, 0), 102),
+        raw("raw-overflow-steady", 0, false, (1, 0), 107),
+        raw("raw-overflow-steady-1-in-4-low-bits", 2, false, (4, 3), 108),
         phase("phase-overflow", false, 0, 103),
         phase("phase-overflow-rebased", true, 0, 104),
         phase("phase-overflow-zero", false, 1, 105),
@@ -138,16 +138,16 @@ struct Predictor {
     b: Vec<i16>,
 }
 
-fn raw(name: &'static str, low_bits: u32, pairs: bool, period: usize, seed: u64) -> Crafted {
+fn raw(name: &'static str, low_bits: u32, pairs: bool, (period, first): (usize, usize), seed: u64) -> Crafted {
     const ORDER: usize = 3;
     const RADIUS: usize = 1;
     const SEGMENT: usize = 32;
-    let (rows, cols) = (37usize, 77usize);
+    let (rows, cols) = (37usize, if period > 1 { 135usize } else { 77 });
     let mut r = Random::new(seed);
     let mut body = vec![ORDER as u8, RADIUS as u8 + 1];
     body.extend((SEGMENT as u16).to_le_bytes());
-    body.push(period as u8);
-    let steady = |d: usize| period > 0 && d.is_multiple_of(period);
+    body.push((period + first) as u8);
+    let steady = |d: usize| period > 0 && d % period == first;
     let mut predictors = Vec::new();
     for _ in 0..cols.div_ceil(SEGMENT) {
         for taps in [0, 2 * RADIUS + 1] {
@@ -177,9 +177,10 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, period: usize, seed: u64)
     let u: Vec<u32> = (0..rows * cols).map(|_| any_size(&mut r, 16)).collect();
     let mut streams = Vec::new();
     for i in 0..32 {
-        let unit = period.max(1);
-        let (from, to) = (i * (cols / unit) / 32 * unit, (i + 1) * (cols / unit) / 32 * unit);
-        let to = if i == 31 { cols } else { to };
+        // section 5.1
+        let (unit, before) = if first > 0 { (period, period - first) } else { (period.max(1), 0) };
+        let start = |i: usize| if i == 0 { 0 } else { i * ((cols + before) / unit) / 32 * unit - before };
+        let (from, to) = (start(i), if i == 31 { cols } else { start(i + 1) });
         let mut bits = Bits::default();
         for t in 0..rows {
             let line = &u[t * cols + from..t * cols + to];
@@ -240,7 +241,7 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, period: usize, seed: u64)
                 v[at - cols]
             };
             let value = if steady(d) {
-                let left = if d > 0 { v[at - period] } else { 0 };
+                let left = if d >= period { v[at - period] } else { 0 };
                 let above = if start { 0 } else { v[at - cols] };
                 let low_two = (left & 1 | above & 2) ^ (u[at] % 4) as i64;
                 // the number the nearest to the prediction with these two bits

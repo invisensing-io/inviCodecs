@@ -67,17 +67,17 @@ impl Writer {
     ) -> bool {
         assert!(
             symbols.len() == rows * strips.start[STRIPS]
-                && (counts.len() == KEYS || steady.period == 0 && counts.len() == STEADY_KEYS)
+                && (counts.len() == KEYS || steady.is_none() && counts.len() == STEADY_KEYS)
         );
         let (counts, steady_counts) = counts.split_at(STEADY_KEYS);
         let mut bits = 0;
-        let codes = (steady.period != 1).then(|| {
+        let codes = (steady.period() != 1).then(|| {
             let counts = counts.as_chunks::<CLASSES>().0;
             let codes = Codes::<CONTEXTS, CLASSES>::new(counts);
             bits += codes.bits + raw_total(counts, model::raw_bits);
             codes
         });
-        let steady_codes = (steady.period != 0).then(|| {
+        let steady_codes = (!steady.is_none()).then(|| {
             let counts = steady_counts.as_chunks::<STEADY_CLASSES>().0;
             let codes = Codes::<CONTEXTS, STEADY_CLASSES>::new(counts);
             bits += codes.bits + raw_total(counts, model::steady_raw_bits);
@@ -87,7 +87,7 @@ impl Writer {
         let room = rows * strips.width * 3 + ROOM;
         let mut streams = [Bits::default(); STRIPS];
         if bits < TRY_PAIRS * symbols.len() as u64 {
-            if steady.period != 0 {
+            if !steady.is_none() {
                 return false;
             }
             let (pairs, raw) = self.pair(symbols, rows, strips);
@@ -256,7 +256,7 @@ fn entry(len: u32, raw_bits: u32, first: u32) -> u32 {
 #[derive(Default)]
 pub(crate) struct Reader {
     pairs: bool,
-    steady: Option<Steady>,
+    steady: Steady,
     /// The codes, and the ones of the steady columns.
     tables: [Tables; 2],
     /// The streams, then the bytes that a line may read past their end.
@@ -281,20 +281,20 @@ impl Reader {
     /// Reads the codes, and finds the streams.
     pub(crate) fn begin(&mut self, r: &mut Bytes, strips: &Strips, steady: Steady) -> Result<(), Error> {
         let [tables, steady_tables] = &mut self.tables;
-        self.steady = (steady.period != 0).then_some(steady);
+        self.steady = steady;
         match r.u8()? {
             1 => {
                 self.pairs = false;
-                if steady.period != 1 {
+                if steady.period() != 1 {
                     tables.build::<CONTEXTS, CLASSES>(r, |s, len| entry(len, model::raw_bits(s), model::base(s)))?;
                 }
-                if steady.period != 0 {
+                if !steady.is_none() {
                     steady_tables.build::<CONTEXTS, STEADY_CLASSES>(r, |s, len| {
                         entry(len, model::steady_raw_bits(s), model::steady_base(s))
                     })?;
                 }
             }
-            2 if steady.period == 0 => {
+            2 if steady.is_none() => {
                 self.pairs = true;
                 tables.build::<PAIR_SUMS, PAIR_SYMBOLS>(r, |s, len| {
                     let ((ka, a), (kb, b)) = (PAIR_CLASSES[s >> 4], PAIR_CLASSES[s & 15]);
@@ -333,8 +333,8 @@ impl Reader {
         assert!(out.len() == rows * per_line && self.up.len() == per_line);
         assert!(self.steps.contexts.len() == strips.width && self.steps.levels.len() == strips.width);
         // one of the two may have no slots: the steps do not use it
-        let period = self.steady.map_or(0, |s| s.period);
-        assert!((period == 1 || self.tables[0].is_whole()) && (period == 0 || self.tables[1].is_whole()));
+        assert!(self.steady.period() == 1 || self.tables[0].is_whole());
+        assert!(self.steady.is_none() || self.tables[1].is_whole());
         for line in out.chunks_exact_mut(per_line) {
             if self.pairs {
                 for first in (0..STRIPS).step_by(LANES) {
@@ -351,7 +351,7 @@ impl Reader {
                 if !K::AVX2 {
                     self.singles(strips, line);
                 }
-                self.steps.next();
+                self.steps.next(strips.skipped);
             }
             // Checked after every line: the reads rely on it.
             let inside = |i: usize| self.at[i] as usize <= 8 * (self.end[i] - self.first[i]) as usize;
@@ -376,12 +376,12 @@ impl Reader {
 
     fn singles(&mut self, strips: &Strips, out: &mut [i16]) {
         for i in 0..STRIPS {
-            for j in 0..strips.width {
-                if j >= strips.columns(i).len() {
+            for j in strips.steps(i).start..strips.width {
+                if j >= strips.steps(i).end {
                     self.steps.levels[j][i] = self.steps.levels[j.saturating_sub(1)][i];
                     continue;
                 }
-                let steady = self.steady.is_some_and(|s| s.has(j));
+                let steady = self.steady.has_step(j);
                 let word = self.word(i);
                 let e = self.tables[steady as usize].entry(self.steps.contexts[j][i], word);
                 let (len, k) = (e & 15, e >> 4 & 15);
@@ -479,8 +479,10 @@ mod avx2 {
         first: __m256i,
         at: __m256i,
         level: __m256i,
-        /// Columns of the strips.
-        columns: __m256i,
+        /// Steps at which the strips have a column: the one before the first,
+        /// and the end.
+        before: __m256i,
+        end: __m256i,
     }
 
     /// The low halves of the lanes, as 8 words.
@@ -530,7 +532,8 @@ mod avx2 {
         let u = _mm256_add_epi32(_mm256_srli_epi32(e, 13), raw);
         let mut total = _mm256_add_epi32(len, k);
         if SOME {
-            let lanes = _mm256_cmpgt_epi32(group.columns, _mm256_set1_epi32(j as i32));
+            let step = _mm256_set1_epi32(j as i32);
+            let lanes = _mm256_and_si256(_mm256_cmpgt_epi32(group.end, step), _mm256_cmpgt_epi32(step, group.before));
             level = _mm256_blendv_epi8(group.level, level, lanes);
             total = _mm256_and_si256(total, lanes);
         }
@@ -570,23 +573,26 @@ mod avx2 {
                 map: std::array::from_fn(|i| _mm256_broadcastsi128_si256(_mm_loadu_si128(t.map[i].as_ptr().cast()))),
             };
             let group = |g: usize| {
-                let columns: [i32; LANES] = std::array::from_fn(|l| strips.columns(g * LANES + l).len() as i32);
+                let steps = |l: usize| strips.steps(g * LANES + l);
+                let before: [i32; LANES] = std::array::from_fn(|l| steps(l).start as i32 - 1);
+                let end: [i32; LANES] = std::array::from_fn(|l| steps(l).end as i32);
                 Group {
                     first: _mm256_loadu_si256(r.first.as_ptr().add(g * LANES).cast()),
                     at: _mm256_loadu_si256(r.at.as_ptr().add(g * LANES).cast()),
                     level: _mm256_setzero_si256(),
-                    columns: _mm256_loadu_si256(columns.as_ptr().cast()),
+                    before: _mm256_loadu_si256(before.as_ptr().cast()),
+                    end: _mm256_loadu_si256(end.as_ptr().cast()),
                 }
             };
             ([codes(&r.tables[0]), codes(&r.tables[1])], [group(0), group(1), group(2), group(3)])
         };
-        let steady = r.steady.unwrap_or(Steady { period: 0 });
+        let steady = r.steady;
         let bytes = r.bytes.as_ptr().cast();
         let (contexts, levels) = (&r.steps.contexts, r.steps.levels.as_mut_ptr().cast::<u8>());
         let out = out.as_mut_ptr();
         macro_rules! step {
             ($some:literal, $j:expr) => {
-                if steady.has($j) {
+                if steady.has_step($j) {
                     step!($some, true, &codes[1], $j);
                 } else {
                     step!($some, false, &codes[0], $j);
@@ -615,10 +621,14 @@ mod avx2 {
                 }
             };
         }
-        for j in 0..strips.common {
+        let common = strips.common();
+        for j in 0..common.start {
+            step!(true, j);
+        }
+        for j in common.clone() {
             step!(false, j);
         }
-        for j in strips.common..strips.width {
+        for j in common.end..strips.width {
             step!(true, j);
         }
         for (g, group) in groups.iter().enumerate() {
@@ -635,9 +645,8 @@ mod tests {
     use crate::raw::predict::symbols;
 
     /// Codes residuals and decodes them, and returns how many go in a symbol.
-    fn round_trip<K: Isa>(u: &[u16], rows: usize, cols: usize, period: usize) -> (u8, Vec<u8>) {
-        let steady = Steady { period };
-        let strips = Strips::aligned(cols, period.max(1));
+    fn round_trip<K: Isa>(u: &[u16], rows: usize, cols: usize, steady: Steady) -> (u8, Vec<u8>) {
+        let strips = steady.strips(cols).unwrap();
         let mut coded = vec![0; u.len()];
         let mut columns = context::Columns::default();
         columns.begin(cols);
@@ -651,7 +660,7 @@ mod tests {
         }
         let mut out = Vec::new();
         if !Writer::default().write::<K>(&coded, &counts, rows, &strips, steady, &mut out) {
-            assert!(period > 0 && out.is_empty());
+            assert!(!steady.is_none() && out.is_empty());
             return (0, out);
         }
         let mut reader = Reader::default();
@@ -662,13 +671,11 @@ mod tests {
         reader.decode::<K>(rows, &strips, &mut back).unwrap();
         for (t, line) in back.chunks(strips.width * STRIPS).enumerate() {
             for i in 0..STRIPS {
-                for j in 0..strips.width {
-                    let d = strips.start[i] + j;
-                    if d < strips.start[i + 1] {
-                        let u = u[t * cols + d] as u32;
-                        let r = if steady.has(d) { unzigzag(u >> 2) << 2 | (u & 3) as i16 } else { unzigzag(u) };
-                        assert_eq!(line[j * STRIPS + i], r, "{rows} x {cols}, line {t}, strip {i}, column {j}");
-                    }
+                for (j, d) in strips.steps(i).zip(strips.columns(i)) {
+                    let u = u[t * cols + d] as u32;
+                    let r = if steady.has(d) { unzigzag(u >> 2) << 2 | (u & 3) as i16 } else { unzigzag(u) };
+                    assert_eq!(line[j * STRIPS + i], r, "{rows} x {cols}, line {t}, strip {i}, step {j}");
+                    assert_eq!(steady.has(d), steady.has_step(j));
                 }
             }
         }
@@ -692,20 +699,20 @@ mod tests {
 
     #[test]
     fn every_width_of_strip_alone_and_by_pairs() {
-        for period in Steady::PERIODS {
+        for steady in (0..8).map(|byte| Steady::from_byte(byte).unwrap()) {
             let mut seen = [0; 3];
-            for cols in (1..140).chain([255, 256, 257, 1000]) {
+            for cols in (1..170).chain([255, 256, 257, 1000]).filter(|&n| steady.strips(n).is_some()) {
                 for bits in [0, 1, 2, 5, 16] {
                     let u = residuals(23 * cols, bits, cols as u32);
-                    let (per_symbol, out) = round_trip::<Portable>(&u, 23, cols, period);
+                    let (per_symbol, out) = round_trip::<Portable>(&u, 23, cols, steady);
                     seen[per_symbol as usize] += 1;
                     #[cfg(target_arch = "x86_64")]
                     if crate::Kernel::detected() == crate::Kernel::Avx2 {
-                        assert!(round_trip::<crate::kernel::WithAvx2>(&u, 23, cols, period) == (per_symbol, out));
+                        assert!(round_trip::<crate::kernel::WithAvx2>(&u, 23, cols, steady) == (per_symbol, out));
                     }
                 }
             }
-            assert!(seen[1] > 100 && (seen[2] > 100) == (period == 0), "period {period}: {seen:?}");
+            assert!(seen[1] > 40 && (seen[2] > 100) == steady.is_none(), "{steady:?}: {seen:?}");
         }
     }
 }

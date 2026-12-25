@@ -187,7 +187,7 @@ fn band_starts(rows: usize) -> [usize; BANDS + 1] {
 /// The strips of a chunk, if it can be coded: the decoder keeps one value per
 /// lane and step, which narrow chunks waste.
 fn strips(rows: usize, cols: usize, steady: Steady) -> Option<Strips> {
-    let strips = Strips::aligned(cols, steady.period.max(1));
+    let strips = steady.strips(cols)?;
     rows.checked_mul(strips.width * STRIPS).is_some_and(|n| n <= MAX_SAMPLES).then_some(strips)
 }
 
@@ -195,35 +195,41 @@ fn strips(rows: usize, cols: usize, steady: Steady) -> Option<Strips> {
 /// coding apart, judged on 8 lines.
 #[inline(always)]
 fn find_steady(x: &[i16], rows: usize, n: usize, shift: u32) -> Steady {
-    let mut best = (0.0, Steady { period: 0 });
-    for &period in Steady::PERIODS[1..].iter().rev() {
-        let (mut same, mut count) = (0, 0);
-        for t in (1..rows).step_by((rows / 8).max(1)) {
-            let (above, line) = x[(t - 1) * n..(t + 1) * n].split_at(n);
-            same += match period {
-                1 => as_expected::<1>(line, above, shift),
-                2 => as_expected::<2>(line, above, shift),
-                _ => as_expected::<4>(line, above, shift),
-            };
-            count += (n / period).saturating_sub(1);
+    let mut best = (0.0, Steady::default());
+    for period in [4, 2, 1] {
+        let mut judged = false;
+        for first in 0..period {
+            let Some(steady) = Steady::new(period, first).filter(|&s| strips(rows, n, s).is_some()) else { continue };
+            let (mut same, mut count) = (0, 0);
+            for t in (1..rows).step_by((rows / 8).max(1)) {
+                let above = &x[(t - 1) * n + first..t * n];
+                let line = &x[t * n + first..(t + 1) * n];
+                same += match period {
+                    1 => as_expected::<1>(line, above, shift),
+                    2 => as_expected::<2>(line, above, shift),
+                    _ => as_expected::<4>(line, above, shift),
+                };
+                count += line.len() / period - 1;
+            }
+            // Bits drawn at random are the expected ones once in 4. The bits
+            // saved for a column grow about as the square of what is above.
+            let excess = 4.0 * same as f64 / count.max(1) as f64 - 1.0;
+            let gain = excess * excess / period as f64;
+            if excess > 1.0 && gain > best.0 {
+                best = (gain, steady);
+            }
+            judged = true;
         }
-        // Bits drawn at random are the expected ones once in 4. The bits
-        // saved for a column grow about as the square of what is above.
-        let excess = 4.0 * same as f64 / count.max(1) as f64 - 1.0;
-        if excess <= 1.0 {
-            // a shorter period has these columns too
+        if judged && best.1.is_none() {
+            // a shorter period has such columns too
             break;
-        }
-        let gain = excess * excess / period as f64;
-        if gain > best.0 && strips(rows, n, Steady { period }).is_some() {
-            best = (gain, Steady { period });
         }
     }
     best.1
 }
 
 /// Columns of a line whose two low bits are the expected ones, among the
-/// multiples of P but 0.
+/// multiples of P but 0. The lines start at a steady column.
 #[inline(always)]
 fn as_expected<const P: usize>(line: &[i16], above: &[i16], shift: u32) -> u32 {
     let columns = |x| <[i16]>::as_chunks::<P>(x).0.iter().map(|c| c[0] >> shift);
@@ -283,7 +289,7 @@ impl Encoder {
             cols,
         };
         chunk::begin(out);
-        let codable = strips(rows, cols, Steady { period: 0 }).is_some();
+        let codable = strips(rows, cols, Steady::default()).is_some();
         if codable {
             info.shift = encode_body(kernel, self, samples, rows, cols, out) as u8;
         }
@@ -318,7 +324,7 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
     out.push(order as u8);
     out.push(radius.map_or(0, |j| j as u8 + 1));
     out.extend_from_slice(&(segment as u16).to_le_bytes());
-    let period_at = out.len();
+    let steady_at = out.len();
     out.push(0);
     let segments = n.div_ceil(segment);
     for s in 0..segments {
@@ -329,10 +335,10 @@ fn encode_body_with<K: Isa>(e: &mut Encoder, x: &[i16], rows: usize, n: usize, o
     }
 
     let steady = find_steady(x, rows, n, shift);
-    out[period_at] = steady.period as u8;
+    out[steady_at] = steady.byte();
     if !encode_residuals::<K>(e, x, rows, n, shift, radius, segment, steady, out) {
-        out[period_at] = 0;
-        encode_residuals::<K>(e, x, rows, n, shift, radius, segment, Steady { period: 0 }, out);
+        out[steady_at] = 0;
+        encode_residuals::<K>(e, x, rows, n, shift, radius, segment, Steady::default(), out);
     }
     shift
 }
@@ -356,7 +362,7 @@ fn encode_residuals<K: Isa>(
     let range = SampleRange::new(shift);
     let segments = n.div_ceil(segment);
     let strips = strips(rows, n, steady).expect("a shape that was checked");
-    let keys = if steady.period == 0 { entropy::STEADY_KEYS } else { entropy::KEYS };
+    let keys = if steady.is_none() { entropy::STEADY_KEYS } else { entropy::KEYS };
     for line in [&mut e.cur, &mut e.prev] {
         line.clear();
         line.resize(n + 2 * PAD, 0);
@@ -396,7 +402,7 @@ fn encode_residuals<K: Isa>(
             let v = e.cur[PAD + d];
             e.residuals[d] = if steady.has(d) {
                 let above = if first { 0 } else { e.prev[PAD + d] };
-                predict::steady_residual(v, predicted, e.cur[PAD + d - steady.period], above)
+                predict::steady_residual(v, predicted, e.cur[PAD + d - steady.period()], above)
             } else {
                 predict::zigzag(v.wrapping_sub(predicted))
             };
@@ -494,10 +500,7 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
     if segment == 0 {
         return Err(Error::Corrupt("segments without columns"));
     }
-    let steady = Steady { period: r.u8()? as usize };
-    if !Steady::PERIODS.contains(&steady.period) {
-        return Err(Error::Corrupt("period of the steady columns"));
-    }
+    let steady = Steady::from_byte(r.u8()?).ok_or(Error::Corrupt("steady columns"))?;
     let strips = strips(rows, n, steady).ok_or(Error::Corrupt("chunk too narrow for this mode"))?;
     let segments = n.div_ceil(segment);
     d.starts.reset(order, 0);
@@ -518,7 +521,7 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
 
     let shift = info.shift as u32;
     let range = SampleRange::new(shift);
-    d.line.resize(n, [0; BANDS]);
+    d.line.resize(strips.skipped + n, [0; BANDS]);
     for line in [&mut d.cur, &mut d.prev] {
         line.clear();
         line.resize(n + 2 * PAD, [0; BANDS]);
@@ -531,19 +534,20 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
         let alive = (0..BANDS).take_while(|&b| bands[b] + i < bands[b + 1]).count();
         let at: [usize; BANDS] = std::array::from_fn(|b| if b < alive { bands[b] + i } else { 0 });
         predict::gather_bands::<K>(&d.residuals, &at, &strips, &mut d.line);
+        let line = &d.line[strips.skipped..];
         for c in 0..edge {
             let before = match c {
                 0 if i == 0 => [0; BANDS],
                 0 => d.prev[PAD],
                 _ => d.cur[PAD + c - 1],
             };
-            d.cur[PAD + c] = predict::samples(&d.line[c], &before, &d.cur, &d.prev, c, steady);
+            d.cur[PAD + c] = predict::samples(&line[c], &before, &d.cur, &d.prev, c, steady);
         }
         let set = if i == 0 || radius.is_none() { &d.starts } else { &d.fulls };
         for s in 0..segments {
             let (a, b) = ((s * segment).max(edge), ((s + 1) * segment).min(n));
             if a < b {
-                predict::rebuild::<K>(&mut d.cur, &d.prev, &d.line, a, b, &set.get(s, order), range, steady);
+                predict::rebuild::<K>(&mut d.cur, &d.prev, line, a, b, &set.get(s, order), range, steady);
             }
         }
         predict::scatter_bands::<K>(&d.cur[PAD..PAD + n], &at, alive, shift, out);

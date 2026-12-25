@@ -90,10 +90,14 @@ impl Steps {
         self.first_line = true;
     }
 
-    /// Takes the levels of a line, and gives the contexts of the next one.
+    /// Takes the levels of a line, and gives the contexts of the next one. The
+    /// first strip starts at the step `skipped`.
     #[inline(always)]
-    pub(crate) fn next(&mut self) {
+    pub(crate) fn next(&mut self, skipped: usize) {
         let width = self.levels.len();
+        for j in 0..skipped {
+            self.levels[j][0] = self.levels[skipped][0];
+        }
         for (a, l) in self.averages[1..=width].iter_mut().zip(&self.levels) {
             for (a, &l) in a.iter_mut().zip(l) {
                 *a = next(*a, l, self.first_line);
@@ -114,11 +118,14 @@ impl Steps {
 mod tests {
     use super::*;
     use crate::raw::model::level;
+    use crate::raw::predict::Steady;
 
     #[test]
     fn both_give_the_same_contexts() {
-        for (cols, unit) in [(1, 1), (5, 1), (32, 1), (33, 1), (100, 1), (64, 1), (7, 4), (309, 4), (1000, 1)] {
-            let strips = Strips::aligned(cols, unit);
+        for (cols, steady) in
+            [(1, 0), (5, 0), (32, 0), (33, 1), (100, 1), (64, 2), (77, 3), (309, 4), (400, 5), (1000, 7)]
+        {
+            let strips = Steady::from_byte(steady).unwrap().strips(cols).unwrap();
             let (mut columns, mut steps) = (Columns::default(), Steps::default());
             columns.begin(cols);
             steps.begin(strips.width);
@@ -128,16 +135,17 @@ mod tests {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     *l = level(seed >> 16 & (0xFFFF >> (seed >> 8 & 15))) as u8;
                 }
-                for (i, (from, to)) in strips.start.iter().zip(&strips.start[1..]).enumerate() {
-                    for j in (0..strips.width).filter(|_| from < to) {
-                        steps.levels[j][i] = columns.levels[(from + j).min(to - 1)];
+                for i in (0..STRIPS).filter(|&i| !strips.columns(i).is_empty()) {
+                    let levels = &columns.levels[strips.columns(i)];
+                    for j in strips.steps(i).start..strips.width {
+                        steps.levels[j][i] = levels[(j - strips.steps(i).start).min(levels.len() - 1)];
                     }
                 }
                 columns.next(&strips);
-                steps.next();
-                for (i, from) in strips.start[..STRIPS].iter().enumerate() {
-                    for (j, d) in strips.columns(i).enumerate() {
-                        assert_eq!(steps.contexts[j][i], columns.contexts[d], "column {from} + {j} of {cols}");
+                steps.next(strips.skipped);
+                for i in 0..STRIPS {
+                    for (j, d) in strips.steps(i).zip(strips.columns(i)) {
+                        assert_eq!(steps.contexts[j][i], columns.contexts[d], "column {d} of {cols}, steady {steady}");
                         assert!((steps.contexts[j][i] as usize) < CONTEXTS);
                     }
                 }

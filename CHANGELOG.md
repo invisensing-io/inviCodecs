@@ -13,8 +13,7 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
   that are always zero left out; two low bits that seldom change along the line
   coded apart, in every column or in one of 2 or 4.
 - 1.0 (never released): contexts from the sizes above and on the left, no steady
-  low bits; the tables took
-  100 bytes more.
+  low bits; the tables took 100 bytes more.
 
 ### inviCodec Phase
 

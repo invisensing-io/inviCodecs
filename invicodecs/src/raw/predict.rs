@@ -33,20 +33,59 @@ pub(crate) fn zigzag(r: i16) -> u16 {
     (r << 1 ^ r >> 15) as u16
 }
 
-/// Columns whose two low bits hardly change from one to the next: the
-/// multiples of `period`, or none if it is 0.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Columns whose two low bits hardly change from one to the next: `first`, and
+/// one in `period` after it. None if the period is 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Steady {
-    pub period: usize,
+    period: usize,
+    first: usize,
 }
 
 impl Steady {
-    /// Periods a chunk may have.
-    pub(crate) const PERIODS: [usize; 4] = [0, 1, 2, 4];
+    /// `None` for a period or a first column that a chunk cannot have.
+    pub(crate) fn new(period: usize, first: usize) -> Option<Self> {
+        let valid = if period == 0 { first == 0 } else { [1, 2, 4].contains(&period) && first < period };
+        valid.then_some(Steady { period, first })
+    }
+
+    /// As a chunk has it: 0, or the period plus the first column.
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
+        let period = if byte == 0 { 0 } else { 1 << byte.ilog2() };
+        Steady::new(period, byte as usize - period)
+    }
+
+    pub(crate) fn byte(self) -> u8 {
+        (self.period + self.first) as u8
+    }
+
+    pub(crate) fn period(self) -> usize {
+        self.period
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.period == 0
+    }
 
     #[inline(always)]
     pub(crate) fn has(self, column: usize) -> bool {
-        self.period != 0 && column & (self.period - 1) == 0
+        self.period != 0 && column & (self.period - 1) == self.first
+    }
+
+    /// Whether the columns at this step of the strips are steady.
+    #[inline(always)]
+    pub(crate) fn has_step(self, step: usize) -> bool {
+        self.period != 0 && step & (self.period - 1) == 0
+    }
+
+    /// The strips of a line of `n` columns. `None` if they are too few for
+    /// each strip to have a steady one.
+    pub(crate) fn strips(self, n: usize) -> Option<Strips> {
+        if self.period == 0 {
+            return Some(Strips::new(n));
+        }
+        // columns there would be with one more period before the first
+        let whole = n + (self.period - self.first) % self.period;
+        (whole / self.period >= STRIPS).then(|| Strips::aligned(n, self.period, self.first))
     }
 }
 
@@ -159,27 +198,29 @@ pub(crate) fn symbols<K: Isa>(u: &[u16], contexts: &[u8], steady: Steady, levels
     }
 }
 
-/// Residuals of one line of each band, column by column. `rows[b]` is the
-/// line of band b in `residuals`, stored step after step.
+/// Residuals of one line of each band, column by column, after the steps that
+/// the first strip skips. `rows[b]` is the line of band b in `residuals`, stored
+/// step after step.
 #[inline(always)]
 pub(crate) fn gather_bands<K: Isa>(residuals: &[i16], rows: &[usize; BANDS], strips: &Strips, out: &mut [Lanes]) {
     let line = strips.width * STRIPS;
-    assert!(rows.iter().all(|&r| (r + 1) * line <= residuals.len()) && out.len() == strips.start[STRIPS]);
+    assert!(
+        rows.iter().all(|&r| (r + 1) * line <= residuals.len()) && out.len() == strips.skipped + strips.start[STRIPS]
+    );
     // Backwards, so that what a strip writes past its last column, in the
     // first ones of the next strip, is written over.
     for j in (0..strips.width).rev() {
         #[cfg(target_arch = "x86_64")]
         if K::AVX2 {
             // SAFETY: `K::AVX2`, step j of every line is inside `residuals`,
-            // and column `start + j` is inside `out`: the last strip is as
-            // wide as the widest.
+            // and `position + j` is inside `out`: the last strip is as wide as
+            // the widest.
             unsafe { avx2::gather_step(residuals, rows, strips, j, out) };
             continue;
         }
         for i in 0..STRIPS {
-            let d = strips.start[i] + j;
-            if d < strips.start[i + 1] {
-                for (o, r) in out[d].iter_mut().zip(rows) {
+            if strips.steps(i).contains(&j) {
+                for (o, r) in out[strips.position(i) + j].iter_mut().zip(rows) {
                     *o = residuals[r * line + j * STRIPS + i];
                 }
             }
@@ -297,16 +338,15 @@ mod avx2 {
         }
     }
 
-    /// The steady ones among 16 columns that start at a multiple of the
-    /// period, by period.
-    static STEADY_LANES: [[i16; 16]; 5] = {
-        let mut lanes = [[0; 16]; 5];
-        let mut l = 0;
-        while l < 16 {
-            lanes[1][l] = -1;
-            lanes[2][l] = -((l % 2 == 0) as i16);
-            lanes[4][l] = -((l % 4 == 0) as i16);
-            l += 1;
+    /// The steady ones among 16 columns that start at a multiple of 4, by byte.
+    static STEADY_LANES: [[i16; 16]; 8] = {
+        let mut lanes = [[0; 16]; 8];
+        let mut i = 16;
+        while i < 16 * 8 {
+            let (byte, l): (usize, usize) = (i / 16, i % 16);
+            let period = 1 << byte.ilog2();
+            lanes[byte][l] = -((l % period == byte - period) as i16);
+            i += 1;
         }
         lanes
     };
@@ -338,9 +378,9 @@ mod avx2 {
         let (cur, prev) = (cur.as_ptr(), prev.as_ptr());
         let above = _mm256_set1_epi16(if above { 2 } else { 0 });
         let (one, two, three) = (_mm256_set1_epi16(1), _mm256_set1_epi16(2), _mm256_set1_epi16(3));
-        assert!(steady.period == 0 || a.is_multiple_of(steady.period));
+        assert!(a.is_multiple_of(4) && steady.period <= 4);
         // SAFETY: 16 values.
-        let lanes = unsafe { _mm256_loadu_si256(STEADY_LANES[steady.period].as_ptr().cast()) };
+        let lanes = unsafe { _mm256_loadu_si256(STEADY_LANES[steady.byte() as usize].as_ptr().cast()) };
         let mut d = a;
         while d + 16 <= b {
             // `even` predicts columns d, d + 2..., `odd` the ones between
@@ -505,7 +545,7 @@ mod avx2 {
                 *r = unsafe { _mm256_loadu_si256(residuals.as_ptr().add(o).cast()) };
             }
             for (i, &v) in transpose16(r).iter().enumerate() {
-                let d = strips.start[16 * half + i] + j;
+                let d = strips.position(16 * half + i) + j;
                 // SAFETY: d is a column of the line.
                 unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(d).cast(), v) };
             }

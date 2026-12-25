@@ -89,15 +89,15 @@ fn steady_low_bits_take_less_room() {
     let free = raw(rows, cols, 6000, 5);
     let (_, chunk) = round_trip(&free, rows, cols);
     let without = chunk.len();
-    for period in [1, 2, 4] {
-        let (_, chunk) = round_trip(&steady(rows, cols, 6000, period, 5), rows, cols);
+    for (period, first) in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)] {
+        let (_, chunk) = round_trip(&steady(rows, cols, 6000, (period, first), 5), rows, cols);
         // about a bit less for each of these columns
-        assert!(chunk.len() < without - rows * cols / 8 / period, "period {period}: {} of {without}", chunk.len());
+        assert!(chunk.len() < without - rows * cols / 8 / period, "{first} + {period} n: {} of {without}", chunk.len());
         for (rows, cols) in SHAPES {
-            round_trip(&steady(rows, cols, 6000, period, 6), rows, cols);
+            round_trip(&steady(rows, cols, 6000, (period, first), 6), rows, cols);
         }
         for cols in 1..150 {
-            round_trip(&steady(19, cols, 6000, period, 7), 19, cols);
+            round_trip(&steady(19, cols, 6000, (period, first), 7), 19, cols);
         }
     }
     // low bits that would pay, in residuals too small for them

@@ -8,32 +8,51 @@ pub(crate) const STRIPS: usize = 32;
 /// Strips the vector kernels decode in one vector.
 pub(crate) const LANES: usize = 8;
 
-/// The strips of a line of `n` columns.
+/// The strips of a line of `n` columns. A decoder reads column j of the 32
+/// strips together, at step j; the first strip may start a few steps later.
 pub(crate) struct Strips {
     /// First column of every strip, then `n`.
     pub start: [usize; STRIPS + 1],
-    /// Columns of the widest strips. The last strip that has columns is one of
-    /// them.
+    /// Steps of a line: columns of the last strip that has columns, which no
+    /// other exceeds.
     pub width: usize,
-    /// Columns that every strip has.
-    pub common: usize,
+    /// Steps before the first column of the first strip.
+    pub skipped: usize,
 }
 
 impl Strips {
     pub(crate) fn new(n: usize) -> Strips {
-        Strips::aligned(n, 1)
+        Strips::aligned(n, 1, 0)
     }
 
-    /// Strips that all start at a multiple of `unit`; the columns after the
-    /// last multiple go to the last strip.
-    pub(crate) fn aligned(n: usize, unit: usize) -> Strips {
-        let units = n / unit;
-        let mut start: [usize; STRIPS + 1] = std::array::from_fn(|i| i * units / STRIPS * unit);
+    /// Strips that start at `first`, or a multiple of `unit` after it, but for
+    /// the first strip, which has the `first` columns before too. The columns
+    /// after the last multiple go to the last strip.
+    pub(crate) fn aligned(n: usize, unit: usize, first: usize) -> Strips {
+        let skipped = (unit - first) % unit;
+        let units = (n + skipped) / unit;
+        let mut start: [usize; STRIPS + 1] =
+            std::array::from_fn(|i| (i * units / STRIPS * unit).saturating_sub(skipped));
         start[STRIPS] = n;
-        let widths = || start.windows(2).map(|w| w[1] - w[0]);
-        let (width, common) = (widths().max().unwrap_or(0), widths().min().unwrap_or(0));
-        debug_assert_eq!(n - start[STRIPS - 1], width);
-        Strips { start, width, common }
+        // with a first column that is not 0, no strip is empty
+        debug_assert!(skipped == 0 || units >= STRIPS);
+        Strips { start, width: n - start[STRIPS - 1], skipped }
+    }
+
+    /// The steps at which a strip has a column.
+    pub(crate) fn steps(&self, strip: usize) -> std::ops::Range<usize> {
+        let first = if strip == 0 { self.skipped } else { 0 };
+        first..first + self.columns(strip).len()
+    }
+
+    /// The steps at which every strip has a column.
+    pub(crate) fn common(&self) -> std::ops::Range<usize> {
+        self.skipped..(0..STRIPS).map(|i| self.steps(i).end).min().unwrap_or(0).max(self.skipped)
+    }
+
+    /// Where step 0 of a strip is, in a line that starts with the skipped steps.
+    pub(crate) fn position(&self, strip: usize) -> usize {
+        if strip == 0 { 0 } else { self.start[strip] + self.skipped }
     }
 
     pub(crate) fn columns(&self, strip: usize) -> std::ops::Range<usize> {
