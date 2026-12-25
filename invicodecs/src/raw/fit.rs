@@ -11,20 +11,28 @@
 //! and then over the columns of the segment through prefix sums: about
 //! 2P + 4J + 5 products per sample read, instead of one per pair of taps.
 //!
-//! The samples are 16-bit integers, so every sum of products is exact in f64
-//! (below 2^53) and the result does not depend on the order of the additions.
-//! What follows (Cholesky) runs in a fixed order: the same chunk gives the
-//! same bytes on every machine. The coefficients travel in the chunk, so
+//! Every sum runs in a fixed order, column by column and line after line, and
+//! so does what follows (Cholesky): the same chunk gives the same bytes on
+//! every machine. The coefficients travel in the chunk, so
 //! nothing here can affect the decoded samples.
 
 use super::Coefficients;
 use crate::kernel::Isa;
+use std::ops::{Add, AddAssign, Mul};
 
 #[derive(Default)]
 pub(crate) struct Scratch {
-    cur: Vec<f64>,
-    prev: Vec<f64>,
+    single: Lines<f32>,
+    double: Lines<f64>,
     acc: Vec<f64>,
+}
+
+/// The lines of the fit, the ones before them, and the products by column.
+#[derive(Default)]
+struct Lines<T> {
+    cur: Vec<T>,
+    prev: Vec<T>,
+    by_column: Vec<T>,
 }
 
 /// The sums by column, one array of n + 1 values each, one after the other
@@ -65,21 +73,128 @@ impl Sums {
     }
 }
 
+/// Number in which the products are summed.
+trait Real: Copy + Default + From<i16> + Into<f64> + AddAssign + Add<Output = Self> + Mul<Output = Self> {}
+impl Real for f32 {}
+impl Real for f64 {}
+
+/// Lines whose products are added together.
+const TOGETHER: usize = 4;
+
+/// Adds to `acc` the products of `x` and `y` over some lines, at most
+/// TOGETHER: each starts `n` values after the one before.
 #[inline(always)]
-fn add_products(acc: &mut [f64], x: &[f64], y: &[f64]) {
-    for ((a, &x), &y) in acc.iter_mut().zip(x).zip(y) {
-        *a += x * y;
+fn add_products<T: Real>(acc: &mut [T], x: &[T], y: &[T], n: usize, lines: usize) {
+    let len = acc.len();
+    if lines == TOGETHER {
+        let x: [&[T]; TOGETHER] = std::array::from_fn(|l| &x[l * n..][..len]);
+        let y: [&[T]; TOGETHER] = std::array::from_fn(|l| &y[l * n..][..len]);
+        for (d, a) in acc.iter_mut().enumerate() {
+            let two = |l: usize| x[l][d] * y[l][d] + x[l + 1][d] * y[l + 1][d];
+            *a += two(0) + two(2);
+        }
+        return;
+    }
+    for l in 0..lines {
+        for ((a, &x), &y) in acc.iter_mut().zip(&x[l * n..]).zip(&y[l * n..]) {
+            *a += x * y;
+        }
     }
 }
 
+/// Adds the lines themselves.
 #[inline(always)]
-fn add(acc: &mut [f64], x: &[f64]) {
-    for (a, &x) in acc.iter_mut().zip(x) {
-        *a += x;
+fn add<T: Real>(acc: &mut [T], x: &[T], n: usize, lines: usize) {
+    for l in 0..lines {
+        for (a, &x) in acc.iter_mut().zip(&x[l * n..]) {
+            *a += x;
+        }
     }
 }
 
-/// Fits the predictors of every segment on about 16 lines of `x`, whose
+/// Puts in `acc` the sums of products of [`Sums`] over about `most` lines of
+/// `x`, each value being the sum of the columns before it. Returns the number
+/// of lines.
+#[inline(always)]
+fn sum_products<T: Real>(
+    x: &[i16],
+    rows: usize,
+    shift: u32,
+    sums: &Sums,
+    most: usize,
+    scratch: &mut Lines<T>,
+    acc: &mut Vec<f64>,
+) -> usize {
+    let &Sums { order, radius, n } = sums;
+    let Lines { cur, prev, by_column } = scratch;
+    by_column.clear();
+    by_column.resize(sums.arrays() * (n + 1), T::default());
+    // The columns are taken by blocks, so that the sums of a block stay in
+    // the L1 cache while the lines go by.
+    const BLOCK: usize = 128;
+    let first = usize::from(radius.is_some());
+    let lines = (first..rows).step_by((rows / most).max(1));
+    let count = lines.len();
+    let load = |t: usize, dst: &mut Vec<T>| {
+        dst.extend(x[t * n..(t + 1) * n].iter().map(|&v| T::from(v >> shift)));
+    };
+    cur.clear();
+    prev.clear();
+    for t in lines {
+        load(t, cur);
+        if radius.is_some() {
+            load(t - 1, prev);
+        }
+    }
+    for e0 in (0..n).step_by(BLOCK) {
+        let e1 = (e0 + BLOCK).min(n);
+        for l in (0..count).step_by(TOGETHER) {
+            let lines = TOGETHER.min(count - l);
+            let c = &cur[l * n..];
+            for lag in 0..=order.min(n - 1) {
+                let lo = e0.max(lag);
+                if lo < e1 {
+                    let o = sums.cur_cur(lag);
+                    add_products(&mut by_column[o + lo..o + e1], &c[lo..], &c[lo - lag..], n, lines);
+                }
+            }
+            let o = sums.cur();
+            add(&mut by_column[o + e0..o + e1], &c[e0..], n, lines);
+            let Some(j) = radius else { continue };
+            let p = &prev[l * n..];
+            for lag in 0..=(2 * j).min(n - 1) {
+                let lo = e0.max(lag);
+                if lo < e1 {
+                    let o = sums.prev_prev(lag);
+                    add_products(&mut by_column[o + lo..o + e1], &p[lo..], &p[lo - lag..], n, lines);
+                }
+            }
+            for lag in -(j as isize)..=(j + order) as isize {
+                let lo = (e0 as isize).max(-lag);
+                let hi = (e1 as isize).min(n as isize - lag.max(0));
+                if lo < hi {
+                    let o = sums.cur_prev(lag);
+                    let (lo_p, lo, hi) = ((lo + lag) as usize, lo as usize, hi as usize);
+                    add_products(&mut by_column[o + lo..o + hi], &c[lo..], &p[lo_p..], n, lines);
+                }
+            }
+            let o = sums.prev();
+            add(&mut by_column[o + e0..o + e1], &p[e0..], n, lines);
+        }
+    }
+    // each value becomes the sum of the columns before it
+    acc.clear();
+    for column in by_column.chunks_exact(n + 1) {
+        let mut before = 0.0;
+        for &v in column {
+            acc.push(before);
+            before += v.into();
+        }
+    }
+    count
+}
+
+/// Fits the predictors of every segment on 16 to 64 lines of `x`, whose
 /// samples are read as `x >> shift`. `starts` gets the predictors without
 /// taps on the previous line, `fulls` the ones with them (left empty if
 /// `radius` is `None`).
@@ -99,69 +214,15 @@ pub(crate) fn fit<K: Isa>(
 ) {
     debug_assert!(radius.is_none() || rows >= 2);
     let sums = Sums { order, radius, n };
-    let Scratch { cur, prev, acc } = scratch;
-    acc.clear();
-    acc.resize(sums.arrays() * (n + 1), 0.0);
-    // The columns are taken by blocks, so that the sums of a block stay in
-    // the L1 cache while the lines go by.
-    const BLOCK: usize = 128;
-    let first = usize::from(radius.is_some());
-    let lines = (first..rows).step_by((rows / 16).max(1));
-    let count = lines.len();
-    let load = |t: usize, dst: &mut Vec<f64>| {
-        dst.extend(x[t * n..(t + 1) * n].iter().map(|&v| (v >> shift) as f64));
+    // The products in f32 take half the time, and more lines make a better fit.
+    // With many taps, the samples are far under the rate: the equations are
+    // nearly singular, and need f64.
+    let count = if order <= 8 {
+        sum_products(x, rows, shift, &sums, 32, &mut scratch.single, &mut scratch.acc)
+    } else {
+        sum_products(x, rows, shift, &sums, 16, &mut scratch.double, &mut scratch.acc)
     };
-    cur.clear();
-    prev.clear();
-    for t in lines {
-        load(t, cur);
-        if radius.is_some() {
-            load(t - 1, prev);
-        }
-    }
-    for e0 in (0..n).step_by(BLOCK) {
-        let e1 = (e0 + BLOCK).min(n);
-        for l in 0..count {
-            let c = &cur[l * n..(l + 1) * n];
-            for lag in 0..=order.min(n - 1) {
-                let lo = e0.max(lag);
-                if lo < e1 {
-                    let o = sums.cur_cur(lag);
-                    add_products(&mut acc[o + lo..o + e1], &c[lo..e1], &c[lo - lag..e1 - lag]);
-                }
-            }
-            let o = sums.cur();
-            add(&mut acc[o + e0..o + e1], &c[e0..e1]);
-            let Some(j) = radius else { continue };
-            let p = &prev[l * n..(l + 1) * n];
-            for lag in 0..=(2 * j).min(n - 1) {
-                let lo = e0.max(lag);
-                if lo < e1 {
-                    let o = sums.prev_prev(lag);
-                    add_products(&mut acc[o + lo..o + e1], &p[lo..e1], &p[lo - lag..e1 - lag]);
-                }
-            }
-            for lag in -(j as isize)..=(j + order) as isize {
-                let lo = (e0 as isize).max(-lag);
-                let hi = (e1 as isize).min(n as isize - lag.max(0));
-                if lo < hi {
-                    let o = sums.cur_prev(lag);
-                    let (lo_p, hi_p) = ((lo + lag) as usize, (hi + lag) as usize);
-                    let (lo, hi) = (lo as usize, hi as usize);
-                    add_products(&mut acc[o + lo..o + hi], &c[lo..hi], &p[lo_p..hi_p]);
-                }
-            }
-            let o = sums.prev();
-            add(&mut acc[o + e0..o + e1], &p[e0..e1]);
-        }
-    }
-    // each value becomes the sum of the columns before it
-    for a in acc.chunks_exact_mut(n + 1) {
-        let mut before = 0.0;
-        for v in a {
-            before += std::mem::replace(v, before);
-        }
-    }
+    let acc = &scratch.acc;
     let over = |base: usize, lo: isize, hi: isize| -> f64 {
         let lo = lo.clamp(0, n as isize) as usize;
         let hi = hi.clamp(0, n as isize) as usize;
@@ -169,8 +230,8 @@ pub(crate) fn fit<K: Isa>(
     };
 
     let taps = sums.time_lags();
-    starts.reset(order);
-    fulls.reset(order + taps);
+    starts.reset(order, 0);
+    fulls.reset(order, taps);
     let m = order + taps + 1;
     let mut mat = vec![0.0f64; m * m];
     let mut rhs = vec![0.0f64; m];
@@ -199,7 +260,7 @@ pub(crate) fn fit<K: Isa>(
         set(&mut mat, bias, bias, count as f64 * (b - a) as f64);
         rhs[bias] = over(sums.cur(), a, b);
         let solution = solver.solve(&mat, &rhs, m, &without_time);
-        starts.push(&quantise(solution, &mat, &rhs, m, &without_time));
+        starts.push(&quantise(solution, &mat, &rhs, m, &without_time), order);
         let Some(j) = radius else { continue };
         let j = j as isize;
         for u in -j..=j {
@@ -216,7 +277,7 @@ pub(crate) fn fit<K: Isa>(
             rhs[iu] = over(sums.cur_prev(u), a, b);
         }
         let solution = solver.solve(&mat, &rhs, m, &all);
-        fulls.push(&quantise(solution, &mat, &rhs, m, &all));
+        fulls.push(&quantise(solution, &mat, &rhs, m, &all), order);
     }
 }
 

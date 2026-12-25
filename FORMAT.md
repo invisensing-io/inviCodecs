@@ -576,7 +576,7 @@ valid. The library of this repository writes chunks as follows.
 in chunks of 16 lines or less. `S` is the smallest power of two from 32 to 1024
 for which `S * rows` is at least 450 times the number of coefficients of a
 predictor, bias included. The predictors are least-squares fits on a sample of
-the chunk. Each context starts with a code of its own; the two neighbours whose
+32 to 64 lines, or 16 to 32 if `P > 8`. Each context starts with a code of its own; the two neighbours whose
 merging saves the most bits, or costs the least, table included, are merged,
 until there are 16 codes or less and no merging saves anything. Pairs are tried
 when the residuals would take less than 4 bits each one by one, and kept if they

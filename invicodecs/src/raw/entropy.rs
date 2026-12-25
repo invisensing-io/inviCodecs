@@ -635,7 +635,7 @@ mod tests {
     use crate::raw::predict::symbols;
 
     /// Codes residuals and decodes them, and returns how many go in a symbol.
-    fn round_trip<K: Isa>(u: &[u32], rows: usize, cols: usize, period: usize) -> (u8, Vec<u8>) {
+    fn round_trip<K: Isa>(u: &[u16], rows: usize, cols: usize, period: usize) -> (u8, Vec<u8>) {
         let steady = Steady { period };
         let strips = Strips::aligned(cols, period.max(1));
         let mut coded = vec![0; u.len()];
@@ -665,7 +665,7 @@ mod tests {
                 for j in 0..strips.width {
                     let d = strips.start[i] + j;
                     if d < strips.start[i + 1] {
-                        let u = u[t * cols + d];
+                        let u = u[t * cols + d] as u32;
                         let r = if steady.has(d) { unzigzag(u >> 2) << 2 | (u & 3) as i16 } else { unzigzag(u) };
                         assert_eq!(line[j * STRIPS + i], r, "{rows} x {cols}, line {t}, strip {i}, column {j}");
                     }
@@ -676,16 +676,16 @@ mod tests {
     }
 
     /// Residuals below 2^k, k drawn up to `bits`, and now and then any.
-    fn residuals(n: usize, bits: u32, seed: u32) -> Vec<u32> {
+    fn residuals(n: usize, bits: u32, seed: u32) -> Vec<u16> {
         let mut r = seed;
         let mut next = || {
             r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            r >> 16
+            (r >> 16) as u16
         };
         (0..n)
             .map(|_| {
-                let k = next() % (bits + 1);
-                if next() % 97 == 0 { next() } else { next() & ((1 << k) - 1) }
+                let k = next() as u32 % (bits + 1);
+                if next() % 97 == 0 { next() } else { next() & ((1u32 << k) - 1) as u16 }
             })
             .collect()
     }

@@ -29,9 +29,8 @@ const MAX_PAIRS: usize = 16;
 const MAX_TIME_PAIRS: usize = 9;
 
 #[inline(always)]
-pub(crate) fn zigzag(r: i32) -> u32 {
-    let r = r as i16 as i32;
-    ((r << 1) ^ (r >> 31)) as u32
+pub(crate) fn zigzag(r: i16) -> u16 {
+    (r << 1 ^ r >> 15) as u16
 }
 
 /// Columns whose two low bits hardly change from one to the next: the
@@ -54,7 +53,7 @@ impl Steady {
 /// The two low bits expected in a steady column: the lowest as in the steady
 /// column before it, the other as on the line before.
 #[inline(always)]
-fn expected(left: i16, above: i16) -> i16 {
+pub(crate) fn expected(left: i16, above: i16) -> i16 {
     (left & 1) | (above & 2)
 }
 
@@ -68,9 +67,9 @@ fn snap(predicted: i16, low: i16) -> i16 {
 /// Residual of a steady column: 4 times the zig-zagged number of steps of 4
 /// from the prediction, plus how the two low bits differ from the expected.
 #[inline(always)]
-pub(crate) fn steady_residual(v: i16, predicted: i16, left: i16, above: i16) -> u32 {
+pub(crate) fn steady_residual(v: i16, predicted: i16, left: i16, above: i16) -> u16 {
     let steps = v.wrapping_sub(snap(predicted, v & 3)) >> 2;
-    zigzag(steps as i32) << 2 | ((v ^ expected(left, above)) & 3) as u32
+    zigzag(steps) << 2 | ((v ^ expected(left, above)) & 3) as u16
 }
 
 /// The sample of a steady column. `r` is the residual as the entropy coder
@@ -95,7 +94,7 @@ pub(crate) fn residuals<K: Isa>(
     range: SampleRange,
     steady: Steady,
     above: bool,
-    out: &mut [u32],
+    out: &mut [u16],
 ) {
     assert!(p.order <= 32 && p.time.len() <= 17 && a <= b && b <= out.len());
     assert!(cur.len() >= out.len() + 2 * PAD && prev.len() == cur.len());
@@ -116,7 +115,7 @@ pub(crate) fn residuals<K: Isa>(
             let above = if above { prev[PAD + d] } else { 0 };
             steady_residual(cur[PAD + d], predicted as i16, cur[PAD + d - steady.period], above)
         } else {
-            zigzag(cur[PAD + d] as i32 - predicted)
+            zigzag(cur[PAD + d].wrapping_sub(predicted as i16))
         };
     }
 }
@@ -146,7 +145,7 @@ fn class_of(u: u32) -> (u32, u32) {
 
 /// Symbols and levels of a line.
 #[inline(always)]
-pub(crate) fn symbols<K: Isa>(u: &[u32], contexts: &[u8], steady: Steady, levels: &mut [u8], out: &mut [u32]) {
+pub(crate) fn symbols<K: Isa>(u: &[u16], contexts: &[u8], steady: Steady, levels: &mut [u8], out: &mut [u32]) {
     let n = u.len();
     assert!(contexts.len() == n && levels.len() == n && out.len() >= n);
     #[cfg(target_arch = "x86_64")]
@@ -155,8 +154,8 @@ pub(crate) fn symbols<K: Isa>(u: &[u32], contexts: &[u8], steady: Steady, levels
     #[cfg(not(target_arch = "x86_64"))]
     let first = 0;
     for d in first..n {
-        levels[d] = level(u[d]) as u8;
-        out[d] = symbol(u[d], contexts[d], steady.has(d));
+        levels[d] = level(u[d] as u32) as u8;
+        out[d] = symbol(u[d] as u32, contexts[d], steady.has(d));
     }
 }
 
@@ -258,8 +257,7 @@ pub(crate) fn scatter_bands<K: Isa>(line: &[Lanes], rows: &[usize; BANDS], bands
 }
 
 /// Two taps side by side in 32 bits, for a sum of two products.
-#[cfg(target_arch = "x86_64")]
-fn pair(low: i16, high: i16) -> i32 {
+pub(crate) fn pair(low: i16, high: i16) -> i32 {
     (low as u16 as u32 | (high as u16 as u32) << 16) as i32
 }
 
@@ -284,29 +282,65 @@ mod avx2 {
         range: SampleRange,
         steady: Steady,
         above: bool,
-        out: &mut [u32],
+        out: &mut [u16],
     ) -> usize {
-        let zero = _mm256_setzero_si256();
-        // In memory order the older sample of a pair comes first.
-        let mut distance = [zero; MAX_PAIRS];
-        let pairs = p.order.div_ceil(2);
-        for (v, c) in distance.iter_mut().zip(p.distance().chunks(2)) {
-            *v = _mm256_set1_epi32(pair(c.get(1).copied().unwrap_or(0), c[0]));
+        // Unrolled for the shapes of the two sets of parameters the library
+        // proposes; any other goes as if it had all the taps.
+        // SAFETY: the caller's.
+        unsafe {
+            match (p.order, p.time.len()) {
+                (7..=8, 5) => residuals_with::<4, 3>(cur, prev, a, b, p, range, steady, above, out),
+                (7..=8, 0) => residuals_with::<4, 0>(cur, prev, a, b, p, range, steady, above, out),
+                (23..=24, 0) => residuals_with::<12, 0>(cur, prev, a, b, p, range, steady, above, out),
+                _ => residuals_with::<MAX_PAIRS, MAX_TIME_PAIRS>(cur, prev, a, b, p, range, steady, above, out),
+            }
         }
-        let mut time = [zero; MAX_TIME_PAIRS];
-        let time_pairs = p.time.len().div_ceil(2);
-        for (v, c) in time.iter_mut().zip(p.time.chunks(2)) {
-            *v = _mm256_set1_epi32(pair(c[0], c.get(1).copied().unwrap_or(0)));
+    }
+
+    /// The steady ones among 16 columns that start at a multiple of the
+    /// period, by period.
+    static STEADY_LANES: [[i16; 16]; 5] = {
+        let mut lanes = [[0; 16]; 5];
+        let mut l = 0;
+        while l < 16 {
+            lanes[1][l] = -1;
+            lanes[2][l] = -((l % 2 == 0) as i16);
+            lanes[4][l] = -((l % 4 == 0) as i16);
+            l += 1;
         }
+        lanes
+    };
+
+    /// # Safety
+    /// As `residuals`, for at most this many pairs of taps.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn residuals_with<const PAIRS: usize, const TIME_PAIRS: usize>(
+        cur: &[i16],
+        prev: &[i16],
+        a: usize,
+        b: usize,
+        p: &Predictor,
+        range: SampleRange,
+        steady: Steady,
+        above: bool,
+        out: &mut [u16],
+    ) -> usize {
+        let (pairs, time_pairs) = p.pairs.split_at(p.order.div_ceil(2));
+        let distance: [__m256i; PAIRS] = std::array::from_fn(|i| _mm256_set1_epi32(pairs.get(i).copied().unwrap_or(0)));
+        let time: [__m256i; TIME_PAIRS] =
+            std::array::from_fn(|i| _mm256_set1_epi32(time_pairs.get(i).copied().unwrap_or(0)));
         let radius = p.time.len() / 2;
         let bias = _mm256_set1_epi32(p.bias);
         let shift = _mm_cvtsi32_si128(p.shift as i32);
         let (low, high) = (_mm256_set1_epi32(range.low), _mm256_set1_epi32(range.high));
         let (cur, prev) = (cur.as_ptr(), prev.as_ptr());
-        let above = _mm256_set1_epi32(if above { 2 } else { 0 });
-        let (one, two, three) = (_mm256_set1_epi32(1), _mm256_set1_epi32(2), _mm256_set1_epi32(3));
-        // the period divides 8: the same lanes in every vector
-        let lanes = steady_lanes(steady, a);
+        let above = _mm256_set1_epi16(if above { 2 } else { 0 });
+        let (one, two, three) = (_mm256_set1_epi16(1), _mm256_set1_epi16(2), _mm256_set1_epi16(3));
+        assert!(steady.period == 0 || a.is_multiple_of(steady.period));
+        // SAFETY: 16 values.
+        let lanes = unsafe { _mm256_loadu_si256(STEADY_LANES[steady.period].as_ptr().cast()) };
         let mut d = a;
         while d + 16 <= b {
             // `even` predicts columns d, d + 2..., `odd` the ones between
@@ -315,61 +349,43 @@ mod avx2 {
             // after d + 15; there are PAD = 34 on each side.
             unsafe {
                 let at = cur.add(PAD + d);
-                for (i, &c) in distance[..pairs].iter().enumerate() {
+                for (i, &c) in distance.iter().enumerate() {
                     let v = _mm256_loadu_si256(at.sub(2 * i + 2).cast());
                     even = _mm256_add_epi32(even, _mm256_madd_epi16(v, c));
                     let v = _mm256_loadu_si256(at.sub(2 * i + 1).cast());
                     odd = _mm256_add_epi32(odd, _mm256_madd_epi16(v, c));
                 }
                 let at = prev.add(PAD + d - radius);
-                for (i, &c) in time[..time_pairs].iter().enumerate() {
+                for (i, &c) in time.iter().enumerate() {
                     let v = _mm256_loadu_si256(at.add(2 * i).cast());
                     even = _mm256_add_epi32(even, _mm256_madd_epi16(v, c));
                     let v = _mm256_loadu_si256(at.add(2 * i + 1).cast());
                     odd = _mm256_add_epi32(odd, _mm256_madd_epi16(v, c));
                 }
             }
-            let first = _mm256_unpacklo_epi32(even, odd);
-            let second = _mm256_unpackhi_epi32(even, odd);
-            let sums = [_mm256_permute2x128_si256(first, second, 0x20), _mm256_permute2x128_si256(first, second, 0x31)];
-            for (h, &acc) in sums.iter().enumerate() {
-                let predicted = _mm256_min_epi32(_mm256_max_epi32(_mm256_sra_epi32(acc, shift), low), high);
-                // SAFETY: columns below b, inside `cur` and `out`.
-                unsafe {
-                    let v = _mm256_cvtepi16_epi32(_mm_loadu_si128(cur.add(PAD + d + 8 * h).cast()));
-                    let r = _mm256_sub_epi32(v, predicted);
-                    let r = _mm256_srai_epi32(_mm256_slli_epi32(r, 16), 16);
-                    let mut u = _mm256_xor_si256(_mm256_slli_epi32(r, 1), _mm256_srai_epi32(r, 31));
-                    if steady.period != 0 {
-                        let load = |p: *const i16| _mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()));
-                        let left = load(cur.add(PAD + d + 8 * h - steady.period));
-                        let up = load(prev.add(PAD + d + 8 * h));
-                        let expected = _mm256_or_si256(_mm256_and_si256(left, one), _mm256_and_si256(up, above));
-                        let t = _mm256_add_epi32(predicted, two);
-                        let snapped = _mm256_sub_epi32(t, _mm256_and_si256(_mm256_sub_epi32(t, v), three));
-                        let r = _mm256_slli_epi32(_mm256_sub_epi32(v, snapped), 16);
-                        // a multiple of 4: its zig-zag is 4 times the one of the steps
-                        let sign = _mm256_srai_epi32(r, 31);
-                        let steps = _mm256_xor_si256(_mm256_srai_epi32(r, 18), sign);
-                        let steps = _mm256_sub_epi32(_mm256_slli_epi32(steps, 1), sign);
-                        let low = _mm256_and_si256(_mm256_xor_si256(v, expected), three);
-                        u = _mm256_blendv_epi8(u, _mm256_or_si256(_mm256_slli_epi32(steps, 2), low), lanes);
-                    }
-                    _mm256_storeu_si256(out.as_mut_ptr().add(d + 8 * h).cast(), u);
+            let clamp = |acc: __m256i| _mm256_min_epi32(_mm256_max_epi32(_mm256_sra_epi32(acc, shift), low), high);
+            // the 16 columns, in order
+            let predicted = _mm256_blend_epi16(clamp(even), _mm256_slli_epi32(clamp(odd), 16), 0b1010_1010);
+            // SAFETY: columns below b, inside `cur`, `prev` and `out`.
+            unsafe {
+                let v = _mm256_loadu_si256(cur.add(PAD + d).cast());
+                let zigzag = |r: __m256i| _mm256_xor_si256(_mm256_slli_epi16(r, 1), _mm256_srai_epi16(r, 15));
+                let mut u = zigzag(_mm256_sub_epi16(v, predicted));
+                if steady.period != 0 {
+                    let left = _mm256_loadu_si256(cur.add(PAD + d - steady.period).cast());
+                    let up = _mm256_loadu_si256(prev.add(PAD + d).cast());
+                    let expected = _mm256_or_si256(_mm256_and_si256(left, one), _mm256_and_si256(up, above));
+                    let t = _mm256_add_epi16(predicted, two);
+                    let snapped = _mm256_sub_epi16(t, _mm256_and_si256(_mm256_sub_epi16(t, v), three));
+                    let steps = _mm256_srai_epi16(_mm256_sub_epi16(v, snapped), 2);
+                    let low = _mm256_and_si256(_mm256_xor_si256(v, expected), three);
+                    u = _mm256_blendv_epi8(u, _mm256_or_si256(_mm256_slli_epi16(zigzag(steps), 2), low), lanes);
                 }
+                _mm256_storeu_si256(out.as_mut_ptr().add(d).cast(), u);
             }
             d += 16;
         }
         d
-    }
-
-    /// The lanes of the steady columns, in a vector that starts at `column`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    fn steady_lanes(steady: Steady, column: usize) -> __m256i {
-        let lanes: [i32; 8] = std::array::from_fn(|l| if steady.has(column + l) { -1 } else { 0 });
-        // SAFETY: 8 values.
-        unsafe { _mm256_loadu_si256(lanes.as_ptr().cast()) }
     }
 
     /// Symbols by 8 columns; returns the first column left to do.
@@ -379,14 +395,17 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(super) unsafe fn symbols(
-        u: &[u32],
+        u: &[u16],
         contexts: &[u8],
         steady: Steady,
         levels: &mut [u8],
         out: &mut [u32],
     ) -> usize {
-        // for the steady columns: two low bits apart, and other keys
-        let lanes = steady_lanes(steady, 0);
+        // For the steady columns: two low bits apart, and other keys. The
+        // period divides 8: the same lanes in every vector.
+        let lanes: [i32; 8] = std::array::from_fn(|l| if steady.has(l) { -1 } else { 0 });
+        // SAFETY: 8 values.
+        let lanes = unsafe { _mm256_loadu_si256(lanes.as_ptr().cast()) };
         let pick =
             |a: usize, b: usize| _mm256_blendv_epi8(_mm256_set1_epi32(a as i32), _mm256_set1_epi32(b as i32), lanes);
         let (apart, low) = (pick(0, 2), pick(0, 3));
@@ -397,7 +416,7 @@ mod avx2 {
             // SAFETY: 8 values at d in every slice.
             let (v, context) = unsafe {
                 (
-                    _mm256_loadu_si256(u.as_ptr().add(d).cast()),
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(u.as_ptr().add(d).cast())),
                     _mm256_cvtepu8_epi32(_mm_loadl_epi64(contexts.as_ptr().add(d).cast())),
                 )
             };

@@ -101,19 +101,29 @@ struct Coefficients {
     heads: Vec<(u8, i32)>,
     taps: Vec<i16>,
     per_set: usize,
+    /// For the encoder: the taps as the vector kernel multiplies them.
+    pairs: Vec<i32>,
+    pairs_per_set: usize,
 }
 
 impl Coefficients {
-    fn reset(&mut self, per_set: usize) {
+    /// Predictors of `order` taps on the line and `time` on the one before.
+    fn reset(&mut self, order: usize, time: usize) {
         self.heads.clear();
         self.taps.clear();
-        self.per_set = per_set;
+        self.pairs.clear();
+        self.per_set = order + time;
+        self.pairs_per_set = order.div_ceil(2) + time.div_ceil(2);
     }
 
-    fn push(&mut self, (shift, bias, taps): &(u8, i32, Vec<i16>)) {
+    fn push(&mut self, (shift, bias, taps): &(u8, i32, Vec<i16>), order: usize) {
         debug_assert_eq!(taps.len(), self.per_set);
         self.heads.push((*shift, *bias));
         self.taps.extend_from_slice(taps);
+        let (distance, time) = taps.split_at(order);
+        // in memory order, the older sample of a pair comes first
+        self.pairs.extend(distance.chunks(2).map(|c| predict::pair(c.get(1).copied().unwrap_or(0), c[0])));
+        self.pairs.extend(time.chunks(2).map(|c| predict::pair(c[0], c.get(1).copied().unwrap_or(0))));
     }
 
     fn read(&mut self, r: &mut Bytes) -> Result<(), Error> {
@@ -137,10 +147,13 @@ impl Coefficients {
         }
     }
 
+    #[inline(always)]
     fn get(&self, segment: usize, order: usize) -> Predictor<'_> {
         let (shift, bias) = self.heads[segment];
         let (distance, time) = self.taps[segment * self.per_set..][..self.per_set].split_at(order);
-        Predictor { order, shift: shift as u32, bias, distance, time }
+        let pairs = self.pairs.get(segment * self.pairs_per_set..).unwrap_or_default();
+        let pairs = pairs.get(..self.pairs_per_set).unwrap_or_default();
+        Predictor { order, shift: shift as u32, bias, distance, time, pairs }
     }
 }
 
@@ -153,6 +166,7 @@ struct Predictor<'a> {
     bias: i32,
     distance: &'a [i16],
     time: &'a [i16],
+    pairs: &'a [i32],
 }
 
 impl Predictor<'_> {
@@ -182,27 +196,40 @@ fn strips(rows: usize, cols: usize, steady: Steady) -> Option<Strips> {
 #[inline(always)]
 fn find_steady(x: &[i16], rows: usize, n: usize, shift: u32) -> Steady {
     let mut best = (0.0, Steady { period: 0 });
-    for &period in &Steady::PERIODS[1..] {
-        let (mut same, mut count) = (0u32, 0u32);
+    for &period in Steady::PERIODS[1..].iter().rev() {
+        let (mut same, mut count) = (0, 0);
         for t in (1..rows).step_by((rows / 8).max(1)) {
             let (above, line) = x[(t - 1) * n..(t + 1) * n].split_at(n);
-            let mut before = line[0] >> shift;
-            for (&v, &up) in line.iter().zip(above).step_by(period).skip(1) {
-                let v = v >> shift;
-                same += u32::from(predict::steady_residual(v, 0, before, up >> shift) & 3 == 0);
-                count += 1;
-                before = v;
-            }
+            same += match period {
+                1 => as_expected::<1>(line, above, shift),
+                2 => as_expected::<2>(line, above, shift),
+                _ => as_expected::<4>(line, above, shift),
+            };
+            count += (n / period).saturating_sub(1);
         }
         // Bits drawn at random are the expected ones once in 4. The bits
         // saved for a column grow about as the square of what is above.
         let excess = 4.0 * same as f64 / count.max(1) as f64 - 1.0;
+        if excess <= 1.0 {
+            // a shorter period has these columns too
+            break;
+        }
         let gain = excess * excess / period as f64;
-        if excess > 1.0 && gain > best.0 && strips(rows, n, Steady { period }).is_some() {
+        if gain > best.0 && strips(rows, n, Steady { period }).is_some() {
             best = (gain, Steady { period });
         }
     }
     best.1
+}
+
+/// Columns of a line whose two low bits are the expected ones, among the
+/// multiples of P but 0.
+#[inline(always)]
+fn as_expected<const P: usize>(line: &[i16], above: &[i16], shift: u32) -> u32 {
+    let columns = |x| <[i16]>::as_chunks::<P>(x).0.iter().map(|c| c[0] >> shift);
+    let (left, next) = (columns(line), columns(line).skip(1));
+    let expected = left.zip(columns(above).skip(1)).map(|(left, above)| predict::expected(left, above));
+    next.zip(expected).map(|(v, expected)| u32::from((v ^ expected) & 3 == 0)).sum()
 }
 
 /// Compresses chunks, reusing its buffers from one to the next.
@@ -215,7 +242,7 @@ pub struct Encoder {
     fulls: Coefficients,
     cur: Vec<i16>,
     prev: Vec<i16>,
-    residuals: Vec<u32>,
+    residuals: Vec<u16>,
     columns: context::Columns,
     symbols: Vec<u32>,
     counts: Vec<u32>,
@@ -371,7 +398,7 @@ fn encode_residuals<K: Isa>(
                 let above = if first { 0 } else { e.prev[PAD + d] };
                 predict::steady_residual(v, predicted, e.cur[PAD + d - steady.period], above)
             } else {
-                predict::zigzag(v as i32 - predicted as i32)
+                predict::zigzag(v.wrapping_sub(predicted))
             };
         }
         let line = &mut e.symbols[t * n..(t + 1) * n];
@@ -473,8 +500,8 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
     }
     let strips = strips(rows, n, steady).ok_or(Error::Corrupt("chunk too narrow for this mode"))?;
     let segments = n.div_ceil(segment);
-    d.starts.reset(order);
-    d.fulls.reset(order + params.time_taps());
+    d.starts.reset(order, 0);
+    d.fulls.reset(order, params.time_taps());
     for _ in 0..segments {
         d.starts.read(&mut r)?;
         if radius.is_some() {
