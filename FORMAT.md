@@ -9,7 +9,7 @@ Two codecs share the format:
 
 | Codec | Samples | Loss |
 |---|---|---|
-| **inviCodec Raw** (codec 1), version 1.0 | int16 | none |
+| **inviCodec Raw** (codec 1), version 2.0 | int16 | none |
 | **inviCodec Phase** (codec 2), version 2.0 | float32 phase in radians | rounding to a multiple of 2^-13 rad, nothing else |
 
 Contents:
@@ -18,7 +18,7 @@ Contents:
 2. [Chunk](#2-chunk): header, checksum
 3. [Versions](#3-versions): how they evolve, what a decoder does with a newer one
 4. [Stored body](#4-stored-body)
-5. [inviCodec Raw, version 1](#5-invicodec-raw-version-1)
+5. [inviCodec Raw, version 2](#5-invicodec-raw-version-2)
 6. [inviCodec Phase, version 2](#6-invicodec-phase-version-2)
 7. [Inside HDF5](#7-inside-hdf5)
 8. [Notes for encoders](#8-notes-for-encoders)
@@ -131,8 +131,8 @@ says which version of the codec wrote it.
 - The **major** number changes when the bytes get another meaning. A decoder
   refuses a major number greater than the ones it knows, and says that the chunk
   was written by a newer version. It goes on reading every older one that was
-  released: a file does not expire. Major number 0 is corrupt. Version 1 of
-  inviCodec Phase was never released; nothing has to read it.
+  released: a file does not expire. Major number 0 is corrupt. Version 1 of both
+  codecs was never released; nothing has to read it.
 - The **minor** number changes when the encoder writes different bytes and the
   existing ones keep their meaning: a better choice of the predictors, or a new
   mode or extrapolation (byte 7). A decoder must accept any minor number. It
@@ -154,7 +154,7 @@ encoder uses this mode when the other ones do not make the chunk smaller.
 
 For inviCodec Phase, the samples are the *rounded* ones (section 6.1).
 
-## 5. inviCodec Raw, version 1
+## 5. inviCodec Raw, version 2
 
 Each sample is predicted from its neighbours; the residuals are coded with
 static Huffman codes, in 32 bit streams.
@@ -271,23 +271,8 @@ pair) of line `t`:
   `bitlen(u[t-1][d])`;
 - where a pair has no second column, `bitlen(u[t-1][d+1])` counts as 0.
 
-The codes are written as follows, with `C` the number of contexts (33 or 49):
-
-| Field | Type | Value |
-|---|---|---|
-| number of codes | u8 | 1 to 16 |
-| map | `C` x u8 | for each context, the number of its code |
-| length | u32 | bytes of the bit stream that follows |
-| codes | bit stream | one after the other |
-
-Each code is written as those of section 6.6: one bit, 0 if no residual uses the
-code, or 1 followed by `first` and `last` (6 bits each if `N = 1`, 8 bits each if
-`N = 2`) and 4 bits for each symbol from `first` to `last`. The rules for the
-lengths, the canonical codes and the order of their bits are those of section
-6.6. The map names only codes that exist, and no residual uses a code without
-symbols (a decoder that does not look for it finds out at the end of the
-streams, or from the checksum). The bit stream ends with the last code: less than
-8 bits remain, all 0.
+The codes are written as described in section 6.6, with 33 contexts and symbols
+of 6 bits if `N = 1`, 49 contexts and symbols of 8 bits if `N = 2`.
 
 ### 5.5 Streams
 
@@ -295,7 +280,9 @@ One stream per strip:
 
 | Field | Type | |
 |---|---|---|
-| lengths | 32 x u32 | bytes of each stream |
+| width | 6 bits | `w`, 0 to 32 |
+| lengths | 32 x `w` bits | bytes of each stream |
+| | | zero bits up to the end of the byte |
 | streams | 32 bit streams | one after the other |
 
 The stream of a strip holds its symbols, line after line, column after column
@@ -335,7 +322,7 @@ The decoded samples are `round(x)`, bit for bit.
 | `c[0]` to `c[10]` | f32 each | coefficients, from -16 to 16 included; a NaN is corrupt |
 | exceptions | | section 6.4 |
 | codes | | section 6.6 |
-| streams | | section 6.7, one per strip |
+| 32 streams | | section 6.7 |
 
 Nothing follows the last stream.
 
@@ -383,14 +370,9 @@ others; the values of the list replace the samples at the end.
 
 ### 6.5 Prediction
 
-The columns form `N = clamp(cols / 96, 1, 8)` strips; strip `i` covers the
-columns `i cols / N` to `(i + 1) cols / N - 1`. Below, "first column" means the
-first column of a strip.
-
     k[t][d] = prediction + residual        (wrapping, 32 bits)
 
-- **Line 0:** the prediction is `k[0][d-1]`, and 0 in the first column of a
-  strip.
+- **Line 0:** the prediction is `k[0][d-1]`, and 0 for the column 0.
 - **The other lines:** the extrapolation `p`, the same for the whole chunk (byte
   7, bits 4-7), and a correction made of its errors around the sample.
 
@@ -402,8 +384,8 @@ first column of a strip.
       e[t][d] = float32(k[t][d] - p[t][d])                 (the difference is wrapping, 32 bits)
 
   `float32()` rounds to the nearest, ties to even. `e` is 0 on the lines before
-  the one of the last column of the table, and outside the columns of the chunk.
-  So on line 0, `e` is 0 with *hold* and `k[0][d]` with *zero*; the prediction of
+  the one of the last column of the table, and outside the columns of the chunk;
+  the strips of section 6.7 do not matter here. So on line 0, `e` is 0 with *hold* and `k[0][d]` with *zero*; the prediction of
   line 0 itself is the one above, whatever the extrapolation. Then
 
       s = c[5] e[t-1][d] + c[6] e[t-1][d-1]
@@ -417,45 +399,67 @@ first column of a strip.
       s = s + c[1] e[t][d-2]
       s = s + c[0] e[t][d-1]
 
-  Here `e[t][d-i]` counts as 0 when the column `d - i` is not in the strip of
-  column `d`. (On the lines before, the neighbours are taken across strips.)
-
       correction = nearest integer to s, ties to even; -2^31 if s is not from -2^31 to below 2^31
       prediction = p[t][d] + correction                    (wrapping, 32 bits)
 
 **The arithmetic of `s` is normative**: float32 operations, each rounded to the
 nearest (ties to even), in the order written, without fused multiply-add and
 without excess precision. Any other way gives other predictions, and wrong
-samples. (Flushing subnormal numbers to zero makes no difference: a term that
+samples. (Each prediction needs the sample before it on the line, but no sample
+of the line before beyond the column `d + 2`: a decoder can rebuild several lines
+side by side, each a few columns behind the one before. Flushing subnormal numbers to zero makes no difference: a term that
 small never changes a sum that is rounded to an integer.)
 
-### 6.6 Codes
+### 6.6 Symbols and codes
 
-The symbol of a zig-zagged residual `u` is `bitlen(u)`, from 0 to 32. The
-context is the sum of the bit lengths of two neighbours, as in section 5.4
-(`N = 1`) but with the strips of section 6.5:
+**Symbols.** The symbol of a zig-zagged residual `u` is its size to half an
+octave, and the bits below follow raw:
 
-    context = bitlen(u[t-1][d]) + bitlen(u[t][d-1])        (0 to 64)
+- `u < 2`: the symbol is `u`, without raw bits;
+- otherwise, with `s = bitlen(u)` (2 to 32), the symbol is
+  `2 (s - 1) + (bit s - 2 of u)`, followed by the `s - 2` low bits of `u`.
 
-with 0 for the line before line 0, and twice `bitlen(u[t-1][d])` in the first
-column of a strip.
+There are 64 symbols. A symbol `k >= 2` thus has `n = floor(k / 2) - 1` raw bits
+`w`, and stands for `u = ((2 + (k mod 2)) << n) + w`.
 
-Each context has its own Huffman code:
+**Contexts.** The code of a symbol is chosen by its *context*, a mean of the
+symbols around it: a running average of the symbols of its column, and the
+symbol on its left. With `y[t][d]` the symbol of line `t`, column `d`, and `A` the
+average, in integers:
 
-| Field | Type | |
+    A[-1][d] = 0
+    A[0][d] = 16 y[0][d]
+    A[t][d] = A[t-1][d] + ((16 y[t][d] - A[t-1][d]) >> 2)     (rounded down)
+
+    context = (3 A[t-1][d] + 16 y[t][d-1]) >> 6               (0 to 63)
+
+In the first column of a strip (section 6.7), `A[t-1][d]` takes the place of
+`16 y[t][d-1]`.
+
+**Codes.** Contexts next to each other may share a code. The codes are written in
+one bit stream, here with 64 contexts and symbols of 6 bits (`q = 6`); section
+5.4 gives the other two cases:
+
+| Field | Type | Value |
 |---|---|---|
-| length | u32 | bytes of the bit stream that follows |
-| codes | bit stream | contexts 0 to 64, one after the other |
+| number of codes | 4 bits | the number, 1 to 16, minus 1 |
+| for each code: contexts | 6 bits | how many contexts take it, minus 1; not written for the last code |
+| lengths | | see below |
 
-For each context, one bit: 0 if the context does not occur, or 1 followed by
-`first` (6 bits) and `last` (6 bits), the first and last symbols present
-(`first <= last <= 32`), and 4 bits for each symbol from `first` to `last`: 0 if
-the symbol is absent, else the length of its code plus 1.
+The first code is the one of the first contexts, from 0 on; the second code, of
+those that follow, and so on. The last code takes all the contexts that are
+left, at least one.
+
+The lengths of a code are one bit, 0 if no residual uses it, or 1 followed by
+`first` and `last` (`q` bits each), the first and last symbols present
+(`first <= last`, below the number of symbols), and 4 bits for each symbol from
+`first` to `last`: 0 if the symbol is absent, else the length of its code plus 1.
 
 Codes have 0 to 11 bits. The code is complete: the sum of `2^(11 - length)` over
-the symbols present is 2048. A symbol alone in its context has a code of length
-0: it takes no bit. The bit stream ends with context 64: less than 8 bits
-remain, all 0. No residual uses a context without a code.
+the symbols present is 2048. A symbol alone in its code has a length of 0: it
+takes no bit. The bit stream ends with the last code: less than 8 bits remain,
+all 0. No residual uses a code without symbols (a decoder that does not look for
+it finds out at the end of the streams, or from the checksum).
 
 The codes are canonical. The symbols are taken by increasing length, then by
 increasing value; the first code is 0; the next code is the previous one plus 1,
@@ -465,19 +469,15 @@ first).
 
 ### 6.7 Streams
 
-One stream per strip, one after the other:
+The columns form the 32 strips of section 5.1, whatever the width of the chunk.
+There is one stream per strip, written with their lengths as in section 5.5.
 
-| Field | Type | |
-|---|---|---|
-| length | u32 | bytes of the bit stream that follows |
-| residuals | bit stream | |
+The stream of a strip holds its residuals, line after line, column after column:
+for each, its code, then its raw bits, at most 41 bits in all. A strip without
+columns has a stream of 0 bytes.
 
-The stream holds the residuals of the strip, line after line, column after
-column. Each is the code of its symbol `s`, in its context, then, if `s >= 2`,
-the `s - 1` low bits of `u` (the bit above them is 1). So `u = 0` for `s = 0`,
-and `u = 2^(s-1) + bits` otherwise.
-
-Each stream ends with its last residual: less than 8 bits remain, all 0.
+Each stream ends with its last residual: less than 8 bits remain, all 0. A
+decoder must check it. The streams are independent of each other.
 
 ## 7. Inside HDF5
 
@@ -538,7 +538,8 @@ take less.
 
 **inviCodec Phase.** The coefficients are a weighted least-squares fit on a
 sample of the chunk: 1000 to 3000 samples, in blocks of 32 columns spread over
-one line in 32. The size of a chunk is a sum of logarithms of residuals, not of
+one line in 32; the first passes, and the choice of the extrapolation, look at a
+third of them. The size of a chunk is a sum of logarithms of residuals, not of
 squares, so each sample is weighted by the inverse of the mean square of the
 residuals around it: a loud place does not decide for the quiet ones. The
 weights come from the previous pass of the fit, which is repeated until it gains

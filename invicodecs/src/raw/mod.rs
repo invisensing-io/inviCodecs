@@ -15,13 +15,13 @@ use crate::bits::Bytes;
 use crate::chunk::{self, ChunkInfo, Codec, Extrapolation, Mode, Version};
 use crate::crc32c::{self, Crc32c};
 use crate::kernel::{Isa, Kernel, dispatched};
+use crate::strips::{STRIPS, Strips};
 use crate::{Error, MAX_SAMPLES};
-use entropy::{STRIPS, Strips};
 use model::{CLASSES, SUMS};
 use predict::{BANDS, Lanes, PAD};
 
 /// Version of inviCodec Raw this library writes.
-pub const VERSION: Version = Version { major: 1, minor: 0 };
+pub const VERSION: Version = Version { major: 2, minor: 0 };
 
 /// Most columns before a sample that a predictor may use.
 pub const MAX_ORDER: usize = 32;

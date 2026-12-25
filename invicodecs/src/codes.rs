@@ -6,7 +6,7 @@
 //! alike, or few.
 
 use crate::Error;
-use crate::bits::{BitReader, BitWriter, Bytes};
+use crate::bits::{BitWriter, Bytes};
 use crate::huffman;
 
 /// Most codes of a chunk.
@@ -117,45 +117,58 @@ impl<const CONTEXTS: usize, const N: usize> Codes<CONTEXTS, N> {
         Self { map, lengths, bits }
     }
 
-    /// Writes the number of codes, the map and the lengths.
+    /// Writes the number of codes, and for each its lengths after the number of
+    /// contexts that take it: those that follow the contexts of the one before.
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        out.push(self.lengths.len() as u8);
-        out.extend_from_slice(&self.map);
-        let at = out.len();
-        out.extend_from_slice(&[0; 4]);
+        const { assert!(MAX_TABLES == 1 << 4 && CONTEXTS <= 1 << 6) };
         let mut w = BitWriter::new(out);
-        for l in &self.lengths {
-            huffman::write_lengths(l, &mut w);
+        w.put(self.lengths.len() as u32 - 1, 4);
+        for (table, lengths) in self.lengths.iter().enumerate() {
+            // the last code takes the rest
+            if table + 1 < self.lengths.len() {
+                let contexts = self.map.iter().filter(|&&t| t as usize == table).count();
+                w.put(contexts as u32 - 1, 6);
+            }
+            huffman::write_lengths(lengths, &mut w);
         }
         w.finish();
-        let len = (out.len() - at - 4) as u32;
-        out[at..at + 4].copy_from_slice(&len.to_le_bytes());
     }
 
-    /// Reads what [`write`](Self::write) wrote: the map names only codes that
-    /// exist. A code without any symbol is `None`.
+    /// Reads what [`write`](Self::write) wrote. A code without any symbol is
+    /// `None`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn read(r: &mut Bytes) -> Result<([u8; CONTEXTS], Vec<Option<[Option<u8>; N]>>), Error> {
-        const BAD: Error = Error::Corrupt("codes");
-        let n = r.u8()? as usize;
-        let map: [u8; CONTEXTS] = r.array()?;
-        if !(1..=MAX_TABLES).contains(&n) || map.iter().any(|&t| t as usize >= n) {
-            return Err(BAD);
-        }
-        let len = r.u32()? as usize;
-        let mut bits = BitReader::new(r.take(len)?);
-        let lengths = (0..n).map(|_| huffman::read_lengths(&mut bits)).collect::<Result<_, _>>()?;
-        if bits.is_finished() { Ok((map, lengths)) } else { Err(BAD) }
+        r.bits(|bits| {
+            let n = bits.get(4)? as usize + 1;
+            let mut map = [0; CONTEXTS];
+            let mut lengths = Vec::with_capacity(n);
+            let mut next = 0;
+            for table in 0..n {
+                let end = if table + 1 < n { next + bits.get(6)? as usize + 1 } else { CONTEXTS };
+                if next >= end || end > CONTEXTS {
+                    return None;
+                }
+                map[next..end].fill(table as u8);
+                next = end;
+                lengths.push(huffman::read_lengths(bits)?);
+            }
+            Some((map, lengths))
+        })
+        .ok_or(Error::Corrupt("codes"))
     }
 
-    /// The code of every (context, symbol), and its length from bit 16 up.
-    pub(crate) fn expand(&self, out: &mut Vec<u32>) {
+    /// For every (context, symbol): the code, its length from bit 16 up, and
+    /// from bit 24 up that length and the number of raw bits of the symbol.
+    pub(crate) fn expand(&self, raw_bits: impl Fn(u32) -> u32, out: &mut Vec<u32>) {
         let codes: Vec<[u32; N]> = self
             .lengths
             .iter()
             .map(|lengths| {
                 let codes = huffman::canonical_codes(lengths);
-                std::array::from_fn(|s| codes[s] as u32 | (lengths[s].unwrap_or(0) as u32) << 16)
+                std::array::from_fn(|s| {
+                    let len = lengths[s].unwrap_or(0) as u32;
+                    codes[s] as u32 | len << 16 | (len + raw_bits(s as u32)) << 24
+                })
             })
             .collect();
         out.clear();

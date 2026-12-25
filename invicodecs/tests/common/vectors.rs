@@ -56,8 +56,8 @@ pub fn vectors() -> Vec<Vector> {
     });
 
     all.push(floats("phase-typical", 40, 200, phase(40, 200, 0.0, 11)));
-    all.push(floats("phase-eight-strips", 9, 803, phase(9, 803, -200.0, 12)));
-    all.push(floats("phase-one-line", 1, 60, phase(1, 60, 3.0, 13)));
+    all.push(floats("phase-few-lines", 9, 803, phase(9, 803, -200.0, 12)));
+    all.push(floats("phase-one-line", 1, 600, phase(1, 600, 3.0, 13)));
     all.push(floats("phase-rebased", 60, 50, phase(60, 50, 40_000.0, 14)));
     all.push(floats("phase-rebased-zero-bits", 60, 50, phase(60, 50, -1.0e6, 15)));
     all.push(floats("phase-constant", 20, 40, vec![0.0; 800]));

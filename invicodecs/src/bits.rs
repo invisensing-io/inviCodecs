@@ -58,11 +58,10 @@ impl<'a> BitReader<'a> {
         Some((v & ((1u64 << k) - 1)) as u32)
     }
 
-    /// Whether everything was read, but for the zero bits that fill the last
-    /// byte.
-    pub(crate) fn is_finished(&mut self) -> bool {
-        let left = self.buf.len() * 8 - self.pos;
-        left < 8 && self.get(left as u32) == Some(0)
+    /// Bytes read, or `None` if the bits left in the last one are not all 0.
+    pub(crate) fn finish(mut self) -> Option<usize> {
+        let left = self.pos.next_multiple_of(8) - self.pos;
+        (self.get(left as u32) == Some(0)).then_some(self.pos / 8)
     }
 }
 
@@ -80,6 +79,15 @@ impl<'a> Bytes<'a> {
         let (head, tail) = self.buf.split_at_checked(n).ok_or(crate::Error::Truncated)?;
         self.buf = tail;
         Ok(head)
+    }
+
+    /// Reads bit fields from here on. They end inside a byte whose other bits
+    /// are 0, and what follows starts with the next one.
+    pub(crate) fn bits<T>(&mut self, read: impl FnOnce(&mut BitReader) -> Option<T>) -> Option<T> {
+        let mut bits = BitReader::new(self.buf);
+        let value = read(&mut bits)?;
+        self.buf = self.buf.get(bits.finish()?..)?;
+        Some(value)
     }
 
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], crate::Error> {
@@ -147,10 +155,12 @@ mod tests {
         for (v, k) in items {
             assert_eq!(r.get(k), Some(v));
         }
-        assert!(r.is_finished());
         assert_eq!(r.get(8), None);
-        out.push(0);
-        assert!(!BitReader::new(&out).is_finished());
+        assert_eq!(r.finish(), Some(out.len()));
+        // a bit that is not 0 after the last one
+        let mut r = BitReader::new(&[0b1000]);
+        assert_eq!(r.get(3), Some(0));
+        assert_eq!(r.finish(), None);
     }
 
     #[test]

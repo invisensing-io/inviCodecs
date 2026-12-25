@@ -10,32 +10,11 @@ use super::model::{self, CLASSES, PAIR_CLASSES, PAIR_SUMS, PAIR_SYMBOLS, SUMS, b
 use crate::Error;
 use crate::bits::Bytes;
 use crate::codes::Codes;
-use crate::huffman::{self, Bits, SLOTS};
+use crate::huffman::{self, Bits, ROOM, SLOTS};
 use crate::kernel::Isa;
-
-pub(crate) const STRIPS: usize = 32;
-/// Strips the vector kernel decodes in one vector.
-const LANES: usize = 8;
+use crate::strips::{self, LANES, STRIPS, Strips};
 
 const STREAMS: Error = Error::Corrupt("bit streams");
-
-/// The strips of a line of `n` columns.
-pub(crate) struct Strips {
-    /// First column of every strip, then `n`.
-    pub start: [usize; STRIPS + 1],
-    /// Columns of the widest strips; the others have one less.
-    pub width: usize,
-}
-
-impl Strips {
-    pub(crate) fn new(n: usize) -> Strips {
-        Strips { start: std::array::from_fn(|i| i * n / STRIPS), width: n.div_ceil(STRIPS) }
-    }
-
-    fn columns(&self, strip: usize) -> std::ops::Range<usize> {
-        self.start[strip]..self.start[strip + 1]
-    }
-}
 
 /// What the encoder does for a residual: raw bits (15), their number (4) and
 /// the key (sum x CLASSES + class), from the low bits up.
@@ -86,16 +65,17 @@ impl Writer {
             |c: &[u32; CLASSES]| c.iter().enumerate().map(|(s, &c)| model::raw_bits(s) as u64 * c as u64).sum::<u64>();
         let bits = codes.bits + counts.iter().map(raw).sum::<u64>();
         // 3 bytes a residual, and room for the last write
-        let room = rows * strips.width * 3 + 16;
+        let room = rows * strips.width * 3 + ROOM;
         let mut streams = [Bits::default(); STRIPS];
         if bits < TRY_PAIRS * symbols.len() as u64 {
             let (pairs, raw) = self.pair(symbols, rows, strips);
             if pairs.bits + raw < bits {
                 out.push(2);
                 pairs.write(out);
-                pairs.expand(&mut self.codes);
+                // the raw bits of a pair do not depend on its symbol alone
+                pairs.expand(|_| 0, &mut self.codes);
                 // at most 43 bits for two residuals, or for one that is alone
-                let room = rows * strips.width.div_ceil(2) * 6 + 16;
+                let room = rows * strips.width.div_ceil(2) * 6 + ROOM;
                 self.streams.resize(room * STRIPS, 0);
                 let mut pairs = self.pairs.iter();
                 for _ in 0..rows {
@@ -103,18 +83,18 @@ impl Writer {
                         let half = strips.columns(i).len().div_ceil(2);
                         for p in pairs.by_ref().take(half) {
                             let code = self.codes[p.key as usize];
-                            let len = code >> 16;
+                            let len = code >> 16 & 15;
                             bits.put((code & 0xFFFF) as u64 | (p.raw as u64) << len, len + p.count as u32, stream);
                         }
                     }
                 }
-                self.finish(&streams, room, out);
+                self.finish(streams, room, out);
                 return;
             }
         }
         out.push(1);
         codes.write(out);
-        codes.expand(&mut self.codes);
+        codes.expand(|class| model::raw_bits(class as usize), &mut self.codes);
         self.streams.resize(room * STRIPS, 0);
         for line in symbols.chunks_exact(strips.start[STRIPS]) {
             for (i, (stream, bits)) in self.streams.chunks_exact_mut(room).zip(&mut streams).enumerate() {
@@ -123,19 +103,20 @@ impl Writer {
                 if K::AVX2 {
                     assert!(self.codes.len() == KEYS);
                     // SAFETY: `K::AVX2`; the keys were counted, so they are
-                    // below KEYS, the length of `codes`.
+                    // below KEYS, the length of `codes`; `stream` has ROOM
+                    // bytes more than the 3 that a symbol does not fill.
                     unsafe { avx2::write(symbols, &self.codes, bits, stream) };
                     continue;
                 }
                 for &v in symbols {
                     let code = self.codes[(v >> KEY_SHIFT) as usize];
-                    let len = code >> 16;
+                    let len = code >> 16 & 15;
                     let word = code & 0xFFFF | (v & 0x7FFF) << len;
-                    bits.put(word as u64, len + (v >> RAW_COUNT_SHIFT & 15), stream);
+                    bits.put(word as u64, code >> 24, stream);
                 }
             }
         }
-        self.finish(&streams, room, out);
+        self.finish(streams, room, out);
     }
 
     /// Makes the pairs, their codes, and counts their raw bits.
@@ -172,10 +153,8 @@ impl Writer {
     }
 
     /// The length of every stream, then the streams.
-    fn finish(&self, streams: &[Bits; STRIPS], room: usize, out: &mut Vec<u8>) {
-        for s in streams {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        }
+    fn finish(&self, streams: [Bits; STRIPS], room: usize, out: &mut Vec<u8>) {
+        strips::write_lengths(&streams.map(|s| s.len()), out);
         for (s, bytes) in streams.iter().zip(self.streams.chunks_exact(room)) {
             out.extend_from_slice(&bytes[..s.len()]);
         }
@@ -232,10 +211,7 @@ impl Reader {
             }
             _ => return Err(Error::Corrupt("residuals per symbol")),
         }
-        let mut lens = [0; STRIPS];
-        for len in &mut lens {
-            *len = r.u32()? as usize;
-        }
+        let lens = strips::read_lengths(r)?;
         self.bytes.clear();
         for (i, len) in lens.into_iter().enumerate() {
             let stream = r.take(len)?;
@@ -385,27 +361,15 @@ fn unzigzag(u: u32) -> i16 {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
+    use crate::huffman::avx2::put8;
+    use crate::strips::FIRST_LANES;
     use core::arch::x86_64::*;
-
-    /// For each number of columns up to 8, a mask of as many lanes.
-    static FIRST: [[i32; 8]; 9] = {
-        let mut t = [[0; 8]; 9];
-        let mut n = 0;
-        while n <= 8 {
-            let mut l = 0;
-            while l < n {
-                t[n][l] = -1;
-                l += 1;
-            }
-            n += 1;
-        }
-        t
-    };
 
     /// Appends the symbols of a line of a strip, by 8.
     ///
     /// # Safety
-    /// The keys are below the length of `codes`.
+    /// The keys are below the length of `codes`, and `out` has ROOM bytes after
+    /// the last one that the symbols fill.
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     #[inline]
     pub(super) unsafe fn write(symbols: &[u32], codes: &[u32], bits: &mut Bits, out: &mut [u8]) {
@@ -413,45 +377,16 @@ mod avx2 {
             // SAFETY: the mask leaves out what is past the end of `symbols`,
             // where the key is then 0; the keys are inside `codes`.
             let (v, code, lanes) = unsafe {
-                let lanes = _mm256_loadu_si256(FIRST[symbols.len()].as_ptr().cast());
+                let lanes = _mm256_loadu_si256(FIRST_LANES[symbols.len()].as_ptr().cast());
                 let v = _mm256_maskload_epi32(symbols.as_ptr().cast(), lanes);
                 (v, _mm256_i32gather_epi32::<4>(codes.as_ptr().cast(), _mm256_srli_epi32(v, KEY_SHIFT as i32)), lanes)
             };
             let code = _mm256_and_si256(code, lanes);
-            let len = _mm256_srli_epi32(code, 16);
+            let len = _mm256_and_si256(_mm256_srli_epi32(code, 16), _mm256_set1_epi32(15));
             let raw = _mm256_sllv_epi32(_mm256_and_si256(v, _mm256_set1_epi32(0x7FFF)), len);
-            let word = _mm256_or_si256(_mm256_and_si256(code, _mm256_set1_epi32(0xFFFF)), raw);
-            let count = _mm256_and_si256(_mm256_srli_epi32(v, RAW_COUNT_SHIFT as i32), _mm256_set1_epi32(15));
-            let total = _mm256_add_epi32(len, count);
-            // two symbols, of 48 bits at most
-            let low = _mm256_set1_epi64x(0xFFFF_FFFF);
-            let first = _mm256_and_si256(total, low);
-            let pairs =
-                _mm256_or_si256(_mm256_and_si256(word, low), _mm256_sllv_epi64(_mm256_srli_epi64(word, 32), first));
-            let lens = _mm256_add_epi64(first, _mm256_srli_epi64(total, 32));
-            // four, unless they take more than 56
-            let fours = _mm256_add_epi64(lens, _mm256_unpackhi_epi64(lens, lens));
-            let long = _mm256_cmpgt_epi64(_mm256_unpacklo_epi64(fours, fours), _mm256_set1_epi64x(56));
-            let (mut p, mut l) = ([0u64; 4], [0u64; 4]);
-            if _mm256_testz_si256(long, long) == 1 {
-                let both = _mm256_or_si256(pairs, _mm256_sllv_epi64(_mm256_unpackhi_epi64(pairs, pairs), lens));
-                // SAFETY: both arrays are 32 bytes long.
-                unsafe {
-                    _mm256_storeu_si256(p.as_mut_ptr().cast(), both);
-                    _mm256_storeu_si256(l.as_mut_ptr().cast(), fours);
-                }
-                bits.put(p[0], l[0] as u32, out);
-                bits.put(p[2], l[2] as u32, out);
-            } else {
-                // SAFETY: as above.
-                unsafe {
-                    _mm256_storeu_si256(p.as_mut_ptr().cast(), pairs);
-                    _mm256_storeu_si256(l.as_mut_ptr().cast(), lens);
-                }
-                for (&p, &l) in p.iter().zip(&l) {
-                    bits.put(p, l as u32, out);
-                }
-            }
+            let word = _mm256_or_si256(_mm256_blend_epi16(code, _mm256_setzero_si256(), 0b1010_1010), raw);
+            // SAFETY: the caller's; a symbol takes at most 24 bits.
+            unsafe { put8(bits, word, _mm256_srli_epi32(code, 24), out) };
         }
     }
 

@@ -15,7 +15,8 @@ use crate::bits::{Bytes, put_varint};
 use crate::chunk::{self, ChunkInfo, Codec, Extrapolation, Mode, Version};
 use crate::crc32c::{self, Crc32c};
 use crate::kernel::{Isa, Kernel, dispatched};
-use predict::{COEFFICIENTS, Coefficients, MAX_COEFFICIENT};
+use crate::strips::Strips;
+use predict::{COEFFICIENTS, Coefficients, Lines, MAX_COEFFICIENT};
 
 /// Version of inviCodec Phase this library writes.
 pub const VERSION: Version = Version { major: 2, minor: 0 };
@@ -54,36 +55,6 @@ pub fn round(x: f32) -> f32 {
     let y = x * SCALE;
     let a = y.abs();
     if a < TWO_23 { ((a + TWO_23) - TWO_23).copysign(y) * STEP } else { x }
-}
-
-/// Most strips of a line.
-const MAX_STRIPS: usize = 8;
-
-/// The strips of a line: its columns, cut in up to 8 parts of 96 columns or
-/// more, that the decoder rebuilds side by side.
-struct Strips {
-    bounds: [usize; MAX_STRIPS + 1],
-    count: usize,
-}
-
-impl Strips {
-    fn new(n: usize) -> Strips {
-        let count = (n / 96).clamp(1, MAX_STRIPS);
-        Strips { bounds: std::array::from_fn(|i| (i * n / count).min(n)), count }
-    }
-
-    fn count(&self) -> usize {
-        self.count
-    }
-
-    fn bounds(&self) -> &[usize] {
-        &self.bounds[..=self.count]
-    }
-
-    /// First column and end of every strip.
-    fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
-        self.bounds().windows(2).map(|b| (b[0], b[1]))
-    }
 }
 
 /// Compresses chunks, reusing its buffers from one to the next.
@@ -219,10 +190,10 @@ fn encode_body_with<K: Isa>(
 
     e.state.begin(n, extrapolation);
     e.writer.begin(rows, n);
-    e.residuals.resize(x.len(), 0);
+    e.residuals.resize(x.len() + huffman::OVERRUN, 0);
     for t in 0..rows {
         let u = &mut e.residuals[t * n..(t + 1) * n];
-        predict::residuals::<K>(&mut e.state, &e.k, t, n, &strips, &c, u);
+        predict::residuals::<K>(&mut e.state, &e.k, t, n, &c, u);
         e.writer.count::<K>(t, u, &strips);
     }
     e.writer.finish::<K>(&e.residuals, rows, n, &strips, out);
@@ -322,9 +293,9 @@ fn rebase(e: &mut Encoder, x: &[f32], n: usize, needed: bool, out: &mut Vec<u8>)
 #[derive(Default)]
 pub struct Decoder {
     kernel: Option<Kernel>,
-    /// One line of residuals, and the last two lines of integers.
-    residuals: Vec<u32>,
-    k: [Vec<i32>; 2],
+    /// Some lines of residuals, and as many of integers after one more.
+    residuals: Lines<u32>,
+    k: Lines<i32>,
     bases: Vec<i64>,
     exceptions: Vec<(u32, u32)>,
     state: predict::State,
@@ -411,36 +382,50 @@ fn decode_body_with<K: Isa>(d: &mut Decoder, body: &[u8], info: &ChunkInfo, out:
         d.exceptions.push((i as u32, bits));
     }
     let strips = Strips::new(n);
-    d.reader.begin(&mut r, n, &strips)?;
+    d.reader.begin(&mut r, &strips)?;
     if !r.is_empty() {
         return Err(Error::Corrupt("extra bytes"));
     }
-    d.residuals.resize(n, 0);
-    for line in &mut d.k {
-        line.resize(n, 0);
-    }
+    let group = predict::group::<K>(info.rows);
+    d.residuals.resize(group, n);
+    d.k.resize(group + 1, n);
     d.state.begin(n, info.extrapolation);
-    for (t, out) in out.chunks_exact_mut(n).enumerate() {
-        d.reader.line::<K>(&strips, &mut d.residuals)?;
-        // the lines t and t - 1
-        d.k.swap(0, 1);
-        let [k, k1] = &mut d.k;
-        predict::rebuild::<K>(&mut d.state, t, k1, &strips, &c, &d.residuals, k);
-        if info.mode == Mode::Rebased {
-            for ((o, &k), &base) in out.iter_mut().zip(&*k).zip(&d.bases) {
-                let k = base.wrapping_add(k as i64).wrapping_shl(zero_bits);
-                *o = (k as f64 * STEP as f64) as f32;
-            }
-        } else {
-            // up to 2^28 in magnitude, and exact: k is a float32 times 8192
-            for (o, &k) in out.iter_mut().zip(&*k) {
-                *o = k as f32 * STEP;
-            }
+    d.reader.line::<K>(&strips, d.residuals.line_mut(0))?;
+    predict::rebuild_first(&mut d.state, d.residuals.line(0), &mut d.k.line_mut(0)[..n]);
+    let bases = (info.mode == Mode::Rebased).then_some((&d.bases[..], zero_bits));
+    let (first, others) = out.split_at_mut(n);
+    samples(d.k.line(0), bases, first);
+    for out in others.chunks_mut(group * n) {
+        let lines = out.len() / n;
+        for i in 0..lines {
+            d.reader.line::<K>(&strips, d.residuals.line_mut(i))?;
         }
+        predict::rebuild::<K>(&mut d.state, &d.residuals, &mut d.k, lines, &c);
+        for (i, out) in out.chunks_exact_mut(n).enumerate() {
+            samples(d.k.line(i + 1), bases, out);
+        }
+        d.k.last_to_first(lines);
     }
-    d.reader.finish(&strips)?;
+    d.reader.finish()?;
     for &(i, bits) in &d.exceptions {
         out[i as usize] = f32::from_bits(bits);
     }
     Ok(())
+}
+
+/// The samples of a line of integers; in the rebased mode, with the bases of
+/// the columns and the number of zero bits.
+#[inline(always)]
+fn samples(k: &[i32], bases: Option<(&[i64], u32)>, out: &mut [f32]) {
+    if let Some((bases, zero_bits)) = bases {
+        for ((o, &k), &base) in out.iter_mut().zip(k).zip(bases) {
+            let k = base.wrapping_add(k as i64).wrapping_shl(zero_bits);
+            *o = (k as f64 * STEP as f64) as f32;
+        }
+    } else {
+        // up to 2^28 in magnitude, and exact: k is a float32 times 8192
+        for (o, &k) in out.iter_mut().zip(k) {
+            *o = k as f32 * STEP;
+        }
+    }
 }

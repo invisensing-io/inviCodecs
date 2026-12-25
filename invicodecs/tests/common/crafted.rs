@@ -44,13 +44,16 @@ impl Bits {
             self.used += 1;
         }
     }
+}
 
-    /// The bytes, after their number.
-    fn finish(self) -> Vec<u8> {
-        let mut out = (self.bytes.len() as u32).to_le_bytes().to_vec();
-        out.extend(self.bytes);
-        out
+/// 32 streams, after their lengths on 16 bits each.
+fn join(streams: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut lengths = Bits::default();
+    lengths.put(16, 6);
+    for s in &streams {
+        lengths.put(s.len() as u64, 16);
     }
+    lengths.bytes.into_iter().chain(streams.into_iter().flatten()).collect()
 }
 
 /// A canonical code for the symbols 0.. of these lengths.
@@ -71,14 +74,17 @@ impl Code {
         Code { lengths, codes }
     }
 
-    /// The table of the code; `n` bits for a symbol.
-    fn describe(&self, bits: &mut Bits, n: u32) {
+    /// The table of a chunk that has no other code; `n` bits for a symbol.
+    fn alone(&self, n: u32) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.put(0, 4);
         bits.put(1, 1);
         bits.put(0, n);
         bits.put(self.lengths.len() as u64 - 1, n);
         for &length in &self.lengths {
             bits.put(length as u64 + 1, 4);
         }
+        bits.bytes
     }
 
     fn put(&self, symbol: usize, bits: &mut Bits) {
@@ -114,7 +120,7 @@ fn crc32c(parts: [&[u8]; 3]) -> u32 {
 }
 
 fn seal(codec: u8, mode: u8, rows: usize, cols: usize, body: &[u8], decoded: &[u8]) -> Vec<u8> {
-    let mut chunk = vec![0x69, 0x56, 0x43, 1, codec, codec, 0, mode];
+    let mut chunk = vec![0x69, 0x56, 0x43, 1, codec, 2, 0, mode];
     chunk.extend((rows as u32).to_le_bytes());
     chunk.extend((cols as u32).to_le_bytes());
     let crc = crc32c([decoded, &chunk, body]);
@@ -155,16 +161,11 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
 
     // One code for all contexts, where all symbols are as long.
     body.push(1 + pairs as u8);
-    let (contexts, code, width) =
-        if pairs { (49, Code::new(vec![8; 256]), 8) } else { (33, Code::new(vec![6; 64]), 6) };
-    body.push(1);
-    body.extend(vec![0; contexts]);
-    let mut table = Bits::default();
-    code.describe(&mut table, width);
-    body.extend(table.finish());
+    let (code, width) = if pairs { (Code::new(vec![8; 256]), 8) } else { (Code::new(vec![6; 64]), 6) };
+    body.extend(code.alone(width));
 
     let u: Vec<u32> = (0..rows * cols).map(|_| any_size(&mut r, 16)).collect();
-    let (mut lengths, mut streams) = (Vec::<u8>::new(), Vec::<u8>::new());
+    let mut streams = Vec::new();
     for i in 0..32 {
         let (from, to) = (i * cols / 32, (i + 1) * cols / 32);
         let mut bits = Bits::default();
@@ -190,12 +191,9 @@ fn raw(name: &'static str, low_bits: u32, pairs: bool, seed: u64) -> Crafted {
                 }
             }
         }
-        let stream = bits.finish();
-        lengths.extend(&stream[..4]);
-        streams.extend(&stream[4..]);
+        streams.push(bits.bytes);
     }
-    body.extend(lengths);
-    body.extend(streams);
+    body.extend(join(streams));
 
     // section 5.3
     let (low, high) = (-32768i64 >> low_bits, 32767i64 >> low_bits);
@@ -291,32 +289,29 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
     varint(2 * 1000 + 1, &mut body);
     body.extend(f32::NEG_INFINITY.to_le_bytes());
 
-    // the same code in every context
-    let code = Code::new((0..33).map(|s| if s < 31 { 5 } else { 6 }).collect());
-    let mut table = Bits::default();
-    for _ in 0..65 {
-        code.describe(&mut table, 6);
-    }
-    body.extend(table.finish());
+    // one code for all contexts, where all symbols are as long
+    let code = Code::new(vec![6; 64]);
+    body.extend(code.alone(6));
 
     let u: Vec<u32> = (0..rows * cols).map(|_| any_size(&mut r, 32)).collect();
-    let strips = (cols / 96).clamp(1, 8);
-    let mut first = vec![0; cols];
-    for i in 0..strips {
-        let (from, to) = (i * cols / strips, (i + 1) * cols / strips);
-        first[from..to].fill(from);
+    let mut streams = Vec::new();
+    for i in 0..32 {
+        let (from, to) = (i * cols / 32, (i + 1) * cols / 32);
         let mut bits = Bits::default();
         for t in 0..rows {
             for &u in &u[t * cols + from..t * cols + to] {
-                let s = bit_length(u);
-                code.put(s as usize, &mut bits);
-                if s >= 2 {
-                    bits.put((u & ((1 << (s - 1)) - 1)) as u64, s - 1);
+                if u < 2 {
+                    code.put(u as usize, &mut bits);
+                } else {
+                    let n = bit_length(u) - 2;
+                    code.put((2 * (n + 1) + (u >> n & 1)) as usize, &mut bits);
+                    bits.put((u & ((1 << n) - 1)) as u64, n);
                 }
             }
         }
-        body.extend(bits.finish());
+        streams.push(bits.bytes);
     }
+    body.extend(join(streams));
 
     // section 6.5
     let (mut errors, mut corrections, mut sums, mut values) = (0, 0, 0, 0);
@@ -335,7 +330,7 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
                 _ => Some(0),
             };
             let prediction = match t {
-                0 if d == first[d] => 0,
+                0 if d == 0 => 0,
                 0 => k[at - 1],
                 _ => {
                     let before = |back: usize, ok: bool| if ok { e[at - back] } else { 0.0 };
@@ -345,7 +340,7 @@ fn phase(name: &'static str, rebased: bool, extrapolation: u8, seed: u64) -> Cra
                     s += c[9] * before(cols - 2, d + 2 < cols);
                     s += c[10] * before(2 * cols, t >= 2);
                     for i in (0..5).rev() {
-                        s += c[i] * before(i + 1, d > first[d] + i);
+                        s += c[i] * before(i + 1, d > i);
                     }
                     let limit = 2_147_483_648.0;
                     let fits = (-limit..limit).contains(&s);

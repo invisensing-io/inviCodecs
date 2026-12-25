@@ -1,6 +1,5 @@
 //! Length-limited canonical Huffman codes, and bit streams, for both codecs.
 
-use crate::Error;
 use crate::bits::{BitReader, BitWriter};
 
 /// Longest code.
@@ -104,31 +103,31 @@ pub(crate) fn write_lengths<const N: usize>(lengths: &[Option<u8>; N], w: &mut B
 }
 
 /// Reads what [`write_lengths`] wrote: a code without any symbol, or one whose
-/// slots fill a decoding table exactly.
-pub(crate) fn read_lengths<const N: usize>(bits: &mut BitReader) -> Result<Option<[Option<u8>; N]>, Error> {
-    const BAD: Error = Error::Corrupt("code lengths");
-    if bits.get(1).ok_or(BAD)? == 0 {
-        return Ok(None);
+/// slots fill a decoding table exactly. `None` if it is neither.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_lengths<const N: usize>(bits: &mut BitReader) -> Option<Option<[Option<u8>; N]>> {
+    if bits.get(1)? == 0 {
+        return Some(None);
     }
-    let first = bits.get(width(N)).ok_or(BAD)? as usize;
-    let last = bits.get(width(N)).ok_or(BAD)? as usize;
+    let first = bits.get(width(N))? as usize;
+    let last = bits.get(width(N))? as usize;
     if first > last || last >= N {
-        return Err(BAD);
+        return None;
     }
     let mut lengths = [None; N];
     for l in &mut lengths[first..=last] {
-        *l = (bits.get(4).ok_or(BAD)? as u8).checked_sub(1);
+        *l = (bits.get(4)? as u8).checked_sub(1);
     }
     // A code of length l has 2^(11 - l) slots. An exact fill also refuses a
     // length 0 among others.
     let mut filled = 0;
     for l in lengths.iter().flatten() {
         if *l as u32 > MAX_CODE {
-            return Err(BAD);
+            return None;
         }
         filled += SLOTS >> l;
     }
-    if filled == SLOTS { Ok(Some(lengths)) } else { Err(BAD) }
+    (filled == SLOTS).then_some(Some(lengths))
 }
 
 /// Fills the slots of a decoding table: `entry(symbol, length of its code)` in
@@ -148,33 +147,83 @@ pub(crate) fn fill<T: Copy, const N: usize>(
     }
 }
 
-/// A bit stream being written.
+/// A bit stream being written: every write puts 8 or 16 whole bytes at the
+/// current position, so its buffer needs [`ROOM`] bytes more than its content.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Bits {
-    acc: u64,
-    /// Bits of `acc`, below 8 between two calls.
-    pending: u32,
+    /// Bits written.
     at: usize,
+    /// Those of the last byte, if it is not full.
+    last: u64,
 }
 
+pub(crate) const ROOM: usize = 16;
+
 impl Bits {
-    /// Appends the `len` (at most 56) bits of `word`. The 8 bytes at the
-    /// current position are written over: `out` needs that much room.
+    /// Appends the `len` (at most 56) bits of `word`.
     #[inline(always)]
     pub(crate) fn put(&mut self, word: u64, len: u32, out: &mut [u8]) {
-        debug_assert!(len <= 56);
-        self.acc |= word << self.pending;
-        self.pending += len;
-        out[self.at..self.at + 8].copy_from_slice(&self.acc.to_le_bytes());
-        self.at += (self.pending / 8) as usize;
-        self.acc >>= self.pending & !7;
-        self.pending &= 7;
+        debug_assert!(len <= 56 && word >> len == 0);
+        let word = self.last | word << (self.at % 8);
+        let byte = self.at / 8;
+        out[byte..byte + 8].copy_from_slice(&word.to_le_bytes());
+        self.at += len as usize;
+        self.last = word >> (8 * (self.at / 8 - byte));
     }
 
     /// Bytes written, the last one filled with zero bits.
     pub(crate) fn len(&self) -> usize {
-        self.at + usize::from(self.pending > 0)
+        self.at.div_ceil(8)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    /// Appends 8 words of `lens` bits each, at most [`MAX_WORD`], four at a
+    /// time. Nothing is set above these bits.
+    ///
+    /// # Safety
+    /// `out` has [`ROOM`] bytes after the last one that the words fill.
+    #[target_feature(enable = "avx2,bmi2")]
+    #[inline]
+    pub(crate) unsafe fn put8(bits: &mut Bits, words: __m256i, lens: __m256i, out: &mut [u8]) {
+        let zero = _mm256_setzero_si256();
+        // two words in 64 bits, then four in 128
+        let first = _mm256_blend_epi32(lens, zero, 0b1010_1010);
+        let pairs = _mm256_or_si256(
+            _mm256_blend_epi32(words, zero, 0b1010_1010),
+            _mm256_sllv_epi64(_mm256_srli_epi64(words, 32), first),
+        );
+        let lens = _mm256_add_epi64(first, _mm256_srli_epi64(lens, 32));
+        // a shift of 64 gives 0
+        let second = _mm256_unpackhi_epi64(pairs, pairs);
+        let low = _mm256_or_si256(pairs, _mm256_sllv_epi64(second, lens));
+        let high = _mm256_srlv_epi64(second, _mm256_sub_epi64(_mm256_set1_epi64x(64), lens));
+        let fours = _mm256_unpacklo_epi64(low, high);
+        let lens = _mm256_add_epi64(lens, _mm256_unpackhi_epi64(lens, lens));
+        for (four, len) in [
+            (_mm256_castsi256_si128(fours), _mm256_castsi256_si128(lens)),
+            (_mm256_extracti128_si256(fours, 1), _mm256_extracti128_si256(lens, 1)),
+        ] {
+            let word = _mm_cvtsi128_si64(four) as u64 as u128 | (_mm_extract_epi64(four, 1) as u64 as u128) << 64;
+            // at most 4 x 30 bits after 7
+            let word = word << (bits.at % 8) | bits.last as u128;
+            debug_assert!(bits.at / 8 + ROOM <= out.len());
+            // SAFETY: inside `out`, by the condition of this function. The byte
+            // read is one of those written: the words have 120 bits at most.
+            unsafe {
+                out.as_mut_ptr().add(bits.at / 8).cast::<u128>().write_unaligned(word.to_le());
+                bits.at += _mm_cvtsi128_si64(len) as usize;
+                bits.last = *out.as_ptr().add(bits.at / 8) as u64;
+            }
+        }
+    }
+
+    /// Longest word of [`put8`].
+    pub(crate) const MAX_WORD: i32 = 30;
 }
 
 /// Whether a stream that ends at byte `end` of `bytes` was read to its end,
@@ -199,8 +248,8 @@ mod tests {
         write_lengths(&lengths, &mut w);
         w.finish();
         let mut r = BitReader::new(&out);
-        assert_eq!(read_lengths(&mut r), Ok((used > 0).then_some(lengths)));
-        assert!(r.is_finished());
+        assert_eq!(read_lengths(&mut r), Some((used > 0).then_some(lengths)));
+        assert_eq!(r.finish(), Some(out.len()));
     }
 
     #[test]

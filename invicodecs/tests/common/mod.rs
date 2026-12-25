@@ -115,8 +115,8 @@ pub const SHAPES: [(usize, usize); 24] = [
 ];
 
 /// Phase whose lines are drawn one by one (`memory` 0), or each from the one
-/// before (`memory` 1), smooth along the fibre: another extrapolation than the
-/// straight line suits it.
+/// before (`memory` 1), smooth along the fibre: the first are predicted from
+/// zero, the others from the line before.
 pub fn restless_phase(rows: usize, cols: usize, memory: i64, seed: u64) -> Vec<f32> {
     let mut r = Random::new(seed);
     let mut step = || r.below(2001) as i64 - 1000;

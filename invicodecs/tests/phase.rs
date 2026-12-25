@@ -51,6 +51,16 @@ fn every_number_of_columns_up_to_200() {
 }
 
 #[test]
+fn every_number_of_lines_up_to_40() {
+    // the decoder rebuilds several lines together
+    for rows in 1..40 {
+        for (cols, kind) in [(1, 0), (6, 1), (61, 0), (75, 1), (300, 0), (323, 1)] {
+            round_trip(&restless_phase(rows, cols, kind, rows as u64), rows, cols);
+        }
+    }
+}
+
+#[test]
 fn strips_of_unequal_width() {
     for cols in (195..1100).step_by(41) {
         round_trip(&phase(12, cols, 0.0, cols as u64), 12, cols);

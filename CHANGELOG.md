@@ -7,20 +7,23 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 
 ### inviCodec Raw
 
-- **1.0** (unreleased): first version. int16, lossless. Least-squares predictor
-  on the line and the line before, Huffman codes by context, for one residual or
-  for two, 32 bit streams, low bits that are always zero left out.
+- **2.0** (unreleased): int16, lossless. Least-squares predictor on the line and
+  the line before, Huffman codes by context, for one residual or for two, 32 bit
+  streams, low bits that are always zero left out.
+- 1.0 (never released): the table of the codes and the lengths of the streams
+  took 100 bytes more.
 
 ### inviCodec Phase
 
 - **2.0** (unreleased): float32 phase rounded to 2^-13 rad. Prediction from the
   line before or from none, chosen for each chunk, with a correction of eleven
   terms (five on the left, five on the line before, one two lines before) fitted
-  for the size of the residuals; Huffman codes by context; one base per column
-  for phase far from zero; every sample that is not a predicted integer kept
-  exactly.
+  for the size of the residuals. Huffman codes for the size of the residuals to
+  half an octave, chosen by a running average of the sizes in the same column,
+  32 bit streams. One base per column for phase far from zero; every sample that
+  is not a predicted integer kept exactly.
 - 1.0 (never released): six terms, a straight line through the two lines before
-  as a third starting point.
+  as a third starting point; prediction and streams in up to 8 strips.
 
 ## Library
 

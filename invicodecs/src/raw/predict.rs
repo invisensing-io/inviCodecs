@@ -5,10 +5,11 @@
 //! not matter: the vector kernels sum pairs of products, the scalar twins sum
 //! one after the other, and both give the same bits.
 
-use super::entropy::{KEY_SHIFT, RAW_COUNT_SHIFT, STRIPS, Strips};
+use super::entropy::{KEY_SHIFT, RAW_COUNT_SHIFT};
 use super::model::{CLASSES, bit_length};
 use super::{Predictor, SampleRange};
 use crate::kernel::Isa;
+use crate::strips::{STRIPS, Strips};
 
 /// Zeros the encoder keeps on each side of a line: the taps reach 32 columns
 /// back and 8 ahead, and the vector kernel one more on each side.

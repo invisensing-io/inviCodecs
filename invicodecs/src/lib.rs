@@ -39,6 +39,7 @@ mod huffman;
 mod kernel;
 pub mod phase;
 pub mod raw;
+mod strips;
 
 pub use chunk::{ChunkInfo, Codec, Extrapolation, HEADER_LEN, MAX_SAMPLES, Mode, Version, chunk_info};
 pub use error::Error;
