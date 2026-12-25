@@ -32,6 +32,7 @@
 
 mod bits;
 mod chunk;
+mod codes;
 mod crc32c;
 mod error;
 mod huffman;

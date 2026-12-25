@@ -530,9 +530,11 @@ valid. The library of this repository writes chunks as follows.
 in chunks of 16 lines or less. `S` is the smallest power of two from 32 to 1024
 for which `S * rows` is at least 450 times the number of coefficients of a
 predictor, bias included. The predictors are least-squares fits on a sample of
-the chunk. Contexts share a code with their neighbours, so that the codes are
-used about equally. Pairs are tried when the residuals would take less than 4
-bits each one by one, and kept if they take less.
+the chunk. Each context starts with a code of its own; the two neighbours whose
+merging saves the most bits, or costs the least, table included, are merged,
+until there are 16 codes or less and no merging saves anything. Pairs are tried
+when the residuals would take less than 4 bits each one by one, and kept if they
+take less.
 
 **inviCodec Phase.** The coefficients are a weighted least-squares fit on a
 sample of the chunk: 1000 to 3000 samples, in blocks of 32 columns spread over

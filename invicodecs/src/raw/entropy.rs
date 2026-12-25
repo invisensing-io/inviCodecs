@@ -6,9 +6,10 @@
 //! pair: one read gives both, and the next symbol starts right after them.
 //! The decoder advances the 32 strips side by side.
 
-use super::model::{self, CLASSES, Codes, PAIR_CLASSES, PAIR_SUMS, PAIR_SYMBOLS, SUMS, bit_length};
+use super::model::{self, CLASSES, PAIR_CLASSES, PAIR_SUMS, PAIR_SYMBOLS, SUMS, bit_length};
 use crate::Error;
 use crate::bits::Bytes;
+use crate::codes::Codes;
 use crate::huffman::{self, Bits, SLOTS};
 use crate::kernel::Isa;
 
