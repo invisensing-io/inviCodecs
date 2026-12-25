@@ -387,173 +387,235 @@ fn sampled(rows: usize) -> impl Iterator<Item = usize> {
     (4..rows).step_by(32)
 }
 
+/// Lines before and columns after the sample, for the error each coefficient
+/// multiplies.
+const TERMS: [(usize, isize); COEFFICIENTS] = [(0, -1), (0, -2), (1, 0), (1, -1), (1, 1), (2, 0)];
+/// Columns the terms take on the left and on the right of a sample.
+const LEFT: usize = 2;
+const RIGHT: usize = 1;
+
+/// Neighbouring columns the fit takes together.
+const BLOCK: usize = 32;
+/// About the number of blocks the fit looks at: more changes nothing.
+const BLOCKS: usize = 128;
+/// Most passes of a fit, for the first extrapolation and for the others, which
+/// start from the weights of the one before.
+const PASSES: [usize; 3] = [8, 4, 4];
+
+/// 8 columns: the terms of [`TERMS`], then the error to predict.
+type Group = [[f32; 8]; COEFFICIENTS + 1];
+/// What a fit adds up: products of two terms, or of a term and the error.
+type Sums = [[[f32; 8]; COEFFICIENTS + 1]; COEFFICIENTS];
+
+/// Buffers of [`choose`].
+#[derive(Default)]
+pub(crate) struct Fit {
+    groups: Vec<Group>,
+    weights: Vec<[f32; 8]>,
+}
+
 /// Chooses the extrapolation and its coefficients (encoder only).
 ///
 /// From `Linear` on, the next one is tried as long as the last one was better:
 /// `Hold` lies between the two others.
 #[inline(always)]
-pub(crate) fn choose<K: Isa>(
-    s: &mut State,
-    k: &[i32],
-    rows: usize,
-    n: usize,
-    strips: &Strips,
-    u: &mut Vec<u32>,
-    scratch: &mut [Vec<f64>; 3],
-) -> (Extrapolation, Coefficients) {
-    let mut attempt = |extrapolation| {
-        let c = fit::<K>(k, rows, n, extrapolation, scratch);
-        (size::<K>(s, k, rows, n, strips, extrapolation, &c, u), extrapolation, c)
-    };
-    let mut best = attempt(Extrapolation::Linear);
-    // the estimate is not exact: a gain below 1/16 bit per sample may be a loss
-    let margin = (sampled(rows).count() * n) as u64 * ONE_BIT / 16;
-    for extrapolation in [Extrapolation::Hold, Extrapolation::Zero] {
-        let other = attempt(extrapolation);
-        if other.0 + margin >= best.0 {
+pub(crate) fn choose(k: &[i32], rows: usize, n: usize, fit: &mut Fit) -> (Extrapolation, Coefficients) {
+    let mut best = (Extrapolation::Linear, [0.0; COEFFICIENTS]);
+    if n <= LEFT + RIGHT || sampled(rows).next().is_none() {
+        return best;
+    }
+    let mut least = f32::INFINITY;
+    let all = [Extrapolation::Linear, Extrapolation::Hold, Extrapolation::Zero];
+    for (extrapolation, passes) in all.into_iter().zip(PASSES) {
+        let samples = fit.gather(k, rows, n, extrapolation) as f32;
+        if extrapolation == Extrapolation::Linear {
+            fit.first_weights(samples);
+        }
+        let (bits, c) = fit.solve(samples, passes);
+        // the estimate is not exact: a gain below 1/32 bit per sample may be a loss
+        if bits + 1.0 / 32.0 >= least {
             break;
         }
-        best = other;
+        least = bits;
+        best = (extrapolation, c);
     }
-    (best.1, best.2)
+    best
 }
 
-/// The unit of [`size`]: 11 fractional bits.
-const ONE_BIT: u64 = 1 << 11;
-
-/// About the size of the residuals of the sampled lines: the sum of
-/// log2(1 + |r|), linear between two powers of two.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn size<K: Isa>(
-    s: &mut State,
-    k: &[i32],
-    rows: usize,
-    n: usize,
-    strips: &Strips,
-    extrapolation: Extrapolation,
-    c: &Coefficients,
-    u: &mut Vec<u32>,
-) -> u64 {
-    s.begin(n, extrapolation);
-    u.resize(n.max(u.len()), 0);
-    let line = |t: usize| &k[t * n..(t + 1) * n];
-    let mut total = 0;
-    for t in sampled(rows) {
-        for t in [t - 2, t - 1] {
-            s.next_line();
-            s.errors(t, line(t), line(t - 1), line(t - 2));
-        }
-        residuals::<K>(s, k, t, n, strips, c, u);
-        // the sum of 4096 of them fits 32 bits
-        for u in u[..n].chunks(4096) {
-            let log = |u: u32| (((u >> 1) as i32 as f32 + 1.0).to_bits() - 1f32.to_bits()) >> 12;
-            total += u.iter().map(|&u| log(u)).sum::<u32>() as u64;
-        }
-    }
-    total
-}
-
-/// Least-squares fit of the coefficients on the sampled lines (encoder only).
-/// Zeros if there is nothing to fit.
-#[inline(always)]
-fn fit<K: Isa>(
-    k: &[i32],
-    rows: usize,
-    n: usize,
-    extrapolation: Extrapolation,
-    scratch: &mut [Vec<f64>; 3],
-) -> Coefficients {
-    const NONE: Coefficients = [0.0; COEFFICIENTS];
-    if n < 4 {
-        return NONE;
-    }
-    let mut a = [[0f64; COEFFICIENTS]; COEFFICIENTS];
-    let mut y = [0f64; COEFFICIENTS];
-    let line = |t: usize| &k[t * n..(t + 1) * n];
-    for t in sampled(rows) {
-        for (i, e) in scratch.iter_mut().enumerate() {
-            e.clear();
-            let (k0, k1, k2) = (line(t - i), line(t - i - 1), line(t - i - 2));
-            match extrapolation {
-                Extrapolation::Linear => {
-                    let lines = k0.iter().zip(k1).zip(k2);
-                    e.extend(lines.map(|((&k0, &k1), &k2)| k0 as f64 - (2.0 * k1 as f64 - k2 as f64)));
+impl Fit {
+    /// Collects the errors of blocks of columns spread over the sampled lines;
+    /// returns the number of samples. A group that is not full ends with zeros.
+    #[inline(always)]
+    fn gather(&mut self, k: &[i32], rows: usize, n: usize, extrapolation: Extrapolation) -> usize {
+        self.groups.clear();
+        let columns = n - LEFT - RIGHT;
+        let per_line = columns.div_ceil(BLOCK);
+        let step = (sampled(rows).count() * per_line).div_ceil(BLOCKS);
+        let mut samples = 0;
+        for (i, t) in sampled(rows).enumerate() {
+            for block in (i % step..per_line).step_by(step) {
+                let first = block * BLOCK;
+                let len = BLOCK.min(columns - first);
+                samples += len;
+                // the errors of the lines t, t - 1 and t - 2, from `LEFT`
+                // columns before the block to `RIGHT` after it
+                let mut e = [[0f32; LEFT + BLOCK + RIGHT]; 3];
+                for (i, e) in e.iter_mut().enumerate() {
+                    let line = |t: usize| &k[t * n + first..][..LEFT + len + RIGHT];
+                    let (k0, k1, k2) = (line(t - i), line(t - i - 1), line(t - i - 2));
+                    for (((e, &k0), &k1), &k2) in e.iter_mut().zip(k0).zip(k1).zip(k2) {
+                        let base = match extrapolation {
+                            Extrapolation::Linear => k1.wrapping_mul(2).wrapping_sub(k2),
+                            Extrapolation::Hold => k1,
+                            Extrapolation::Zero => 0,
+                        };
+                        *e = k0.wrapping_sub(base) as f32;
+                    }
                 }
-                Extrapolation::Hold => e.extend(k0.iter().zip(k1).map(|(&k0, &k1)| k0 as f64 - k1 as f64)),
-                Extrapolation::Zero => e.extend(k0.iter().map(|&k0| k0 as f64)),
+                for at in (0..BLOCK).step_by(8) {
+                    let mut group = [[0f32; 8]; COEFFICIENTS + 1];
+                    let own = (0usize, 0isize);
+                    for (x, (before, right)) in group.iter_mut().zip(TERMS.into_iter().chain([own])) {
+                        let from = (LEFT + at).strict_add_signed(right);
+                        let full = 8.min(len.saturating_sub(at));
+                        x[..full].copy_from_slice(&e[before][from..from + full]);
+                    }
+                    self.groups.push(group);
+                }
             }
         }
-        let [e0, e1, e2] = &*scratch;
-        // e(t,d-1), e(t,d-2), e(t-1,d), e(t-1,d-1), e(t-1,d+1), e(t-2,d) for
-        // the columns that have them all
-        let terms = [&e0[1..n - 2], &e0[..n - 3], &e1[2..n - 1], &e1[1..n - 2], &e1[3..], &e2[2..n - 1]];
-        for i in 0..COEFFICIENTS {
-            y[i] += dot(terms[i], &e0[2..n - 1]);
-            for j in i..COEFFICIENTS {
-                a[i][j] += dot(terms[i], terms[j]);
-            }
-        }
+        samples
     }
-    let trace: f64 = (0..COEFFICIENTS).map(|i| a[i][i]).sum();
-    if trace <= 0.0 {
+
+    /// Weights before any fit, from the differences between columns.
+    #[inline(always)]
+    fn first_weights(&mut self, samples: f32) {
+        self.weights.clear();
+        self.weights.resize(self.groups.len(), [0.0; 8]);
+        self.weigh(samples, |g| std::array::from_fn(|l| g[COEFFICIENTS][l] - g[0][l]));
+    }
+
+    /// Weights every sample by the inverse of the mean square of the residuals
+    /// around it; returns about the size of a residual in bits.
+    ///
+    /// The size of the chunk is a sum of logarithms: a loud place must not
+    /// decide for the quiet ones, whose bits count as much.
+    #[inline(always)]
+    fn weigh(&mut self, samples: f32, residual: impl Fn(&Group) -> [f32; 8]) -> f32 {
+        const PER_BLOCK: usize = BLOCK / 8;
+        const AROUND: usize = 2;
+        let mut logs = [0f32; 8];
+        for (groups, weights) in
+            self.groups.as_chunks::<PER_BLOCK>().0.iter().zip(self.weights.as_chunks_mut::<PER_BLOCK>().0)
+        {
+            // magnitudes, with those of the edges repeated on each side
+            let mut r = [0f32; BLOCK + 2 * AROUND];
+            for (g, r) in groups.iter().zip(r[AROUND..].as_chunks_mut::<8>().0) {
+                *r = residual(g).map(f32::abs);
+                for (sum, r) in logs.iter_mut().zip(r) {
+                    *sum += log2(1.0 + *r);
+                }
+            }
+            for i in 0..AROUND {
+                r[i] = r[AROUND];
+                r[AROUND + BLOCK + i] = r[AROUND + BLOCK - 1];
+            }
+            for (i, w) in weights.as_flattened_mut().iter_mut().enumerate() {
+                let m = ((r[i] + r[i + 1]) + (r[i + 3] + r[i + 4])) + 2.0 * r[i + 2];
+                *w = m * m;
+            }
+        }
+        let bits = logs.iter().sum::<f32>() / samples;
+        // a half of the typical magnitude, times the 6 terms of the sums above
+        let floor = 3.0 * bits.exp2();
+        for w in self.weights.as_flattened_mut() {
+            *w = 1.0 / (*w + floor * floor);
+        }
+        bits
+    }
+
+    /// Weighted least squares, weighted again after each pass. Returns the
+    /// size of the residuals and the coefficients of the best pass.
+    #[inline(always)]
+    fn solve(&mut self, samples: f32, passes: usize) -> (f32, Coefficients) {
+        let mut best = (f32::INFINITY, [0.0; COEFFICIENTS]);
+        for _ in 0..passes {
+            let c = solve(&self.sums());
+            let bits = self.weigh(samples, |g| {
+                let mut r = g[COEFFICIENTS];
+                for (x, &c) in g.iter().zip(&c) {
+                    for (r, &x) in r.iter_mut().zip(x) {
+                        *r -= c * x;
+                    }
+                }
+                r
+            });
+            let gain = best.0 - bits;
+            if gain > 0.0 {
+                best = (bits, c);
+            }
+            if gain < 1.0 / 512.0 {
+                break;
+            }
+        }
+        best
+    }
+
+    #[inline(always)]
+    fn sums(&self) -> Sums {
+        let mut sums = [[[0f32; 8]; COEFFICIENTS + 1]; COEFFICIENTS];
+        for (g, w) in self.groups.iter().zip(&self.weights) {
+            for (i, sums) in sums.iter_mut().enumerate() {
+                let x: [f32; 8] = std::array::from_fn(|l| g[i][l] * w[l]);
+                for (sum, y) in sums.iter_mut().zip(g).skip(i) {
+                    for ((sum, &x), &y) in sum.iter_mut().zip(&x).zip(y) {
+                        *sum += x * y;
+                    }
+                }
+            }
+        }
+        sums
+    }
+}
+
+/// log2(x) for x at least 1, linear between two powers of two.
+#[inline(always)]
+fn log2(x: f32) -> f32 {
+    (x.to_bits() as i32 - 1f32.to_bits() as i32) as f32 * (1.0 / (1 << 23) as f32)
+}
+
+/// Coefficients of a least-squares fit; zeros if there is nothing to fit.
+fn solve(sums: &Sums) -> Coefficients {
+    const N: usize = COEFFICIENTS;
+    const NONE: Coefficients = [0.0; N];
+    let total = |i: usize, j: usize| sums[i.min(j)][i.max(j)].iter().map(|&v| v as f64).sum::<f64>();
+    let mut a: [[f64; N + 1]; N] = std::array::from_fn(|i| std::array::from_fn(|j| total(i, j)));
+    let trace: f64 = (0..N).map(|i| a[i][i]).sum();
+    // not greater: a sum may be infinite or not a number
+    if !(trace > 0.0 && trace.is_finite()) {
         return NONE;
     }
-    for i in 0..COEFFICIENTS {
-        a[i][i] += 1e-9 * trace;
-        for j in 0..i {
-            a[i][j] = a[j][i];
-        }
+    for (i, a) in a.iter_mut().enumerate() {
+        a[i] += 1e-7 * trace;
     }
-    let c = solve(a, y).map(|c| c as f32);
-    if c.iter().all(|c| c.abs() < MAX_COEFFICIENT) { c } else { NONE }
-}
-
-/// Sum of the products, in eight sums so that it vectorises: the order of the
-/// additions is part of the function, whatever the kernel.
-#[inline(always)]
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    let mut sums = [0f64; 8];
-    let (mut xs, mut ys) = (x.chunks_exact(8), y.chunks_exact(8));
-    for (x, y) in (&mut xs).zip(&mut ys) {
-        for ((s, &x), &y) in sums.iter_mut().zip(x).zip(y) {
-            *s += x * y;
-        }
-    }
-    let mut total = 0.0;
-    for s in sums {
-        total += s;
-    }
-    for (&x, &y) in xs.remainder().iter().zip(ys.remainder()) {
-        total += x * y;
-    }
-    total
-}
-
-/// Gaussian elimination with partial pivoting. Not finite if singular.
-fn solve(mut a: [[f64; COEFFICIENTS]; COEFFICIENTS], mut y: [f64; COEFFICIENTS]) -> [f64; COEFFICIENTS] {
-    for col in 0..COEFFICIENTS {
-        let mut pivot = col;
-        for r in col + 1..COEFFICIENTS {
-            if a[r][col].abs() > a[pivot][col].abs() {
-                pivot = r;
-            }
-        }
+    // elimination with partial pivoting
+    for col in 0..N {
+        let pivot = (col..N).fold(col, |p, r| if a[r][col].abs() > a[p][col].abs() { r } else { p });
         a.swap(col, pivot);
-        y.swap(col, pivot);
-        for r in col + 1..COEFFICIENTS {
-            let f = a[r][col] / a[col][col];
-            for c in col..COEFFICIENTS {
-                a[r][c] -= f * a[col][c];
+        let (done, rest) = a.split_at_mut(col + 1);
+        let row = &done[col];
+        for r in rest {
+            let f = r[col] / row[col];
+            for (r, &v) in r[col..].iter_mut().zip(&row[col..]) {
+                *r -= f * v;
             }
-            y[r] -= f * y[col];
         }
     }
-    for r in (0..COEFFICIENTS).rev() {
-        for c in r + 1..COEFFICIENTS {
-            y[r] -= a[r][c] * y[c];
-        }
-        y[r] /= a[r][r];
+    let mut c = [0f64; N];
+    for i in (0..N).rev() {
+        let known: f64 = (i + 1..N).map(|j| a[i][j] * c[j]).sum();
+        c[i] = (a[i][N] - known) / a[i][i];
     }
-    y
+    let c = c.map(|c| c as f32);
+    if c.iter().all(|c| c.abs() < MAX_COEFFICIENT) { c } else { NONE }
 }

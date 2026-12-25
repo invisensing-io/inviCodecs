@@ -96,7 +96,7 @@ pub struct Encoder {
     exceptions: Vec<u32>,
     bases: Vec<i64>,
     residuals: Vec<u32>,
-    fit: [Vec<f64>; 3],
+    fit: predict::Fit,
     state: predict::State,
     writer: huffman::Writer,
 }
@@ -199,7 +199,7 @@ fn encode_body_with<K: Isa>(
     }
 
     let strips = Strips::new(n);
-    let (extrapolation, c) = predict::choose::<K>(&mut e.state, &e.k, rows, n, &strips, &mut e.residuals, &mut e.fit);
+    let (extrapolation, c) = predict::choose(&e.k, rows, n, &mut e.fit);
     for c in c {
         out.extend_from_slice(&c.to_le_bytes());
     }

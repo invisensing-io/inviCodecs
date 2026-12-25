@@ -532,10 +532,15 @@ the chunk. Contexts share a code with their neighbours, so that the codes are
 used about equally. Pairs are tried when the residuals would take less than 4
 bits each one by one, and kept if they take less.
 
-**inviCodec Phase.** The coefficients are a least-squares fit on a sample of the
-chunk, one line in 32. The encoder begins with the *linear* extrapolation, then
-tries *hold*, then *zero*, as long as each makes the residuals of these lines
-smaller, by 1/16 bit per sample or more. *Linear* suits a phase that drifts
+**inviCodec Phase.** The coefficients are a weighted least-squares fit on a
+sample of the chunk: about 4000 samples, in blocks of 32 columns spread over one
+line in 32. The size of a chunk is a sum of logarithms of residuals, not of
+squares, so each sample is weighted by the inverse of the mean square of the
+residuals around it: a loud place does not decide for the quiet ones. The
+weights come from the previous pass of the fit, which is repeated until it gains
+nothing. The encoder begins with the *linear* extrapolation, then tries *hold*,
+then *zero*, as long as each makes the residuals of the sample smaller, by 1/32
+bit per sample or more. *Linear* suits a phase that drifts
 smoothly from one line to the next; the others suit a phase that changes
 faster than the lines follow each other, where a straight line amplifies the
 noise. Integers are predicted up to a magnitude of 2^28 (32 768 rad). The
