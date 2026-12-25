@@ -224,12 +224,12 @@ impl Tables {
         let (map, codes) = Codes::<S, N>::read(r)?;
         self.map.as_flattened_mut()[..S].copy_from_slice(&map);
         self.map.as_flattened_mut()[S..].fill(0);
-        // a code without symbols decodes as anything: no valid chunk uses it
-        self.slots.clear();
         self.slots.resize(codes.len() * SLOTS, 0);
         for (slots, lengths) in self.slots.as_chunks_mut::<SLOTS>().0.iter_mut().zip(&codes) {
-            if let Some(lengths) = lengths {
-                huffman::fill(slots, lengths, &entry);
+            match lengths {
+                Some(lengths) => huffman::fill(slots, lengths, &entry),
+                // decodes as anything: no valid chunk uses it
+                None => slots.fill(0),
             }
         }
         Ok(())

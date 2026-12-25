@@ -15,52 +15,57 @@ const MAX_SYMBOLS: usize = 256;
 pub(crate) fn code_lengths<const N: usize>(counts: &[u32; N]) -> [Option<u8>; N] {
     const { assert!(N <= MAX_SYMBOLS) };
     let mut lengths = [None; N];
-    let mut leaves = [(0u64, 0usize); N];
+    // (count, symbol) in one number, in order
+    let mut leaves = [0u64; N];
     let mut m = 0;
     for (s, &c) in counts.iter().enumerate() {
         if c > 0 {
-            leaves[m] = (c as u64, s);
+            leaves[m] = (c as u64) << 16 | s as u64;
             m += 1;
         }
     }
+    let symbol = |leaf: u64| leaf as usize & 0xFFFF;
     if m <= 1 {
         if m == 1 {
-            lengths[leaves[0].1] = Some(0);
+            lengths[symbol(leaves[0])] = Some(0);
         }
         return lengths;
     }
     leaves[..m].sort_unstable();
+    let mut weight = [0u64; 2 * MAX_SYMBOLS];
+    let mut parent = [0u16; 2 * MAX_SYMBOLS];
+    let mut depth = [0u16; 2 * MAX_SYMBOLS];
+    for (w, l) in weight.iter_mut().zip(&leaves[..m]) {
+        *w = l >> 16;
+    }
     loop {
         // The two lightest nodes merge, from two queues already in order: the
         // leaves, and the merged nodes.
-        let mut weight = [0u64; 2 * MAX_SYMBOLS];
-        let mut parent = [0usize; 2 * MAX_SYMBOLS];
-        for (w, l) in weight.iter_mut().zip(&leaves[..m]) {
-            *w = l.0;
-        }
         let (mut leaf, mut merged) = (0, m);
         for next in m..2 * m - 1 {
+            let mut total = 0;
             for _ in 0..2 {
                 let take_leaf = leaf < m && (merged >= next || weight[leaf] <= weight[merged]);
                 let node = if take_leaf { &mut leaf } else { &mut merged };
-                weight[next] += weight[*node];
-                parent[*node] = next;
+                total += weight[*node];
+                parent[*node] = next as u16;
                 *node += 1;
             }
+            weight[next] = total;
         }
-        let mut depth = [0u32; 2 * MAX_SYMBOLS];
+        depth[2 * m - 2] = 0;
         for i in (0..2 * m - 2).rev() {
-            depth[i] = depth[parent[i]] + 1;
+            depth[i] = depth[parent[i] as usize] + 1;
         }
-        if depth[..m].iter().all(|&d| d <= MAX_CODE) {
-            for (&d, l) in depth.iter().zip(&leaves[..m]) {
-                lengths[l.1] = Some(d as u8);
+        if depth[..m].iter().all(|&d| d as u32 <= MAX_CODE) {
+            for (&d, &l) in depth.iter().zip(&leaves[..m]) {
+                lengths[symbol(l)] = Some(d as u8);
             }
             return lengths;
         }
         // Too deep: flatten the counts (their order does not change).
-        for l in &mut leaves[..m] {
-            l.0 = (l.0 >> 1).max(1);
+        for w in &mut weight[..m] {
+            *w = (*w >> 1).max(1);
         }
     }
 }
@@ -68,16 +73,23 @@ pub(crate) fn code_lengths<const N: usize>(counts: &[u32; N]) -> [Option<u8>; N]
 /// Canonical codes: shorter first, then by symbol. Their bits are reversed,
 /// since the streams start with the least significant bit.
 pub(crate) fn canonical_codes<const N: usize>(lengths: &[Option<u8>; N]) -> [u16; N] {
-    let mut codes = [0u16; N];
-    let mut next = 0u32;
-    for l in 1..=MAX_CODE {
-        next <<= 1;
-        for (code, _) in codes.iter_mut().zip(lengths).filter(|(_, x)| **x == Some(l as u8)) {
-            *code = (next.reverse_bits() >> (32 - l)) as u16;
-            next += 1;
-        }
+    let mut count = [0u16; MAX_CODE as usize + 1];
+    for l in lengths.iter().flatten() {
+        count[*l as usize] += 1;
     }
-    codes
+    // the next code of every length, not reversed
+    let mut next = [0u16; MAX_CODE as usize + 1];
+    for l in 2..next.len() {
+        next[l] = (next[l - 1] + count[l - 1]) << 1;
+    }
+    std::array::from_fn(|s| match lengths[s] {
+        Some(l @ 1..) => {
+            let code = next[l as usize];
+            next[l as usize] += 1;
+            code.reverse_bits() >> (16 - l)
+        }
+        _ => 0,
+    })
 }
 
 /// Bits of the number of a symbol.
@@ -133,17 +145,40 @@ pub(crate) fn read_lengths<const N: usize>(bits: &mut BitReader) -> Option<Optio
 /// Fills the slots of a decoding table: `entry(symbol, length of its code)` in
 /// every slot that starts with the code.
 pub(crate) fn fill<T: Copy, const N: usize>(
-    slots: &mut [T],
+    slots: &mut [T; SLOTS],
     lengths: &[Option<u8>; N],
     entry: impl Fn(usize, u32) -> T,
 ) {
-    let codes = canonical_codes(lengths);
+    const { assert!(N <= MAX_SYMBOLS) };
+    // the symbols by increasing length
+    let mut end = [0usize; MAX_CODE as usize + 1];
+    for l in lengths.iter().flatten() {
+        end[*l as usize] += 1;
+    }
+    let mut total = 0;
+    for end in &mut end {
+        (*end, total) = (total, total + *end);
+    }
+    let mut order = [0u8; MAX_SYMBOLS];
     for (s, l) in lengths.iter().enumerate() {
-        let Some(l) = *l else { continue };
-        let e = entry(s, l as u32);
-        for slot in slots[codes[s] as usize..].iter_mut().step_by(1 << l) {
-            *slot = e;
+        if let Some(l) = l {
+            order[end[*l as usize]] = s as u8;
+            end[*l as usize] += 1;
         }
+    }
+    // The table of the codes of l bits at most has 2^l slots; the next one is
+    // two copies of it, with the codes of l + 1 bits written over.
+    let (mut code, mut done) = (0u32, 0);
+    for (l, &end) in end.iter().enumerate() {
+        if l > 0 {
+            slots.copy_within(..1 << (l - 1), 1 << (l - 1));
+            code <<= 1;
+        }
+        for &s in &order[done..end] {
+            slots[((code << 1).reverse_bits() >> (31 - l)) as usize & (SLOTS - 1)] = entry(s as usize, l as u32);
+            code += 1;
+        }
+        done = end;
     }
 }
 

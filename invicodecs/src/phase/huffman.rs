@@ -229,11 +229,14 @@ impl Reader {
         }
         // A code without symbols reads symbol 0: no valid chunk uses it. One
         // slot more, since the vector kernel reads them by two.
-        self.slots.clear();
         self.slots.resize(MAX_TABLES * SLOTS + 1, 0);
         for (slots, lengths) in self.slots.as_chunks_mut::<SLOTS>().0.iter_mut().zip(&codes) {
-            if let Some(lengths) = lengths {
-                huffman::fill(slots, lengths, |s, l| (l | (s as u32) << 4 | (l + raw_bits(s as u32)) << 10) as u16);
+            match lengths {
+                Some(lengths) => {
+                    let entry = |s, l| (l | (s as u32) << 4 | (l + raw_bits(s as u32)) << 10) as u16;
+                    huffman::fill(slots, lengths, entry);
+                }
+                None => slots.fill(0),
             }
         }
         // whole blocks of 8 steps
