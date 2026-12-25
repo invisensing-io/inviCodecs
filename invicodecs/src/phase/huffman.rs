@@ -219,6 +219,8 @@ const MAX_SAMPLE: usize = MAX_CODE as usize + raw_bits(SYMBOLS as u32 - 1) as us
 
 /// Values that [`Reader::line`] may write after the last column.
 pub(crate) const OVERRUN: usize = LANES;
+/// Strips that the portable code reads in turn.
+const TOGETHER: usize = 8;
 
 impl Reader {
     /// Reads the codes, and finds the streams.
@@ -280,8 +282,8 @@ impl Reader {
             unsafe { avx2::line(self, strips, u) };
         }
         if !K::AVX2 {
-            for i in 0..STRIPS {
-                self.strip(i, strips, u);
+            for first in (0..STRIPS).step_by(TOGETHER) {
+                self.strips(first, strips, u);
             }
             average(&mut self.averages, &self.line, self.first_line);
         }
@@ -307,25 +309,39 @@ impl Reader {
         if (0..STRIPS).all(finished) { Ok(()) } else { Err(STREAMS) }
     }
 
-    /// One line of a strip.
+    /// One line of TOGETHER strips from number `first`, sample after sample in
+    /// turn: a sample waits for the one on its left, not for those of the other
+    /// strips.
     #[inline(always)]
-    fn strip(&mut self, strip: usize, strips: &Strips, u: &mut [u32]) {
-        let columns = strips.columns(strip);
-        let bytes = &self.bytes[self.first[strip] as usize..];
-        let mut at = self.at[strip] as usize;
-        let mut left = self.averages[columns.start];
-        let samples = self.averages[columns.clone()].iter().zip(&mut self.line[columns.clone()]);
-        for ((&average, symbol), u) in samples.zip(&mut u[columns]) {
-            let word = u64::from_le_bytes(*bytes[at / 8..].first_chunk().unwrap()) >> (at % 8);
-            let table = self.tables.as_flattened()[context(average, left) as usize];
+    fn strips(&mut self, first: usize, strips: &Strips, u: &mut [u32]) {
+        let columns: [_; TOGETHER] = std::array::from_fn(|l| strips.columns(first + l));
+        let bytes: [_; TOGETHER] = std::array::from_fn(|l| &self.bytes[self.first[first + l] as usize..]);
+        let mut at: [usize; TOGETHER] = std::array::from_fn(|l| self.at[first + l] as usize);
+        let mut left: [u32; TOGETHER] = columns.clone().map(|c| self.averages[c.start]);
+        let mut sample = |l: usize, d: usize| {
+            let word = u64::from_le_bytes(*bytes[l][at[l] / 8..].first_chunk().unwrap()) >> (at[l] % 8);
+            let table = self.tables.as_flattened()[context(self.averages[d], left[l]) as usize];
             let slot = self.slots[table as usize + (word as usize & (SLOTS - 1))] as u32;
             let (len, s, all) = (slot & 15, slot >> 4 & 63, slot >> 10);
-            *u = FIRST[s as usize] | ((word & ((1u64 << all) - 1)) >> len) as u32;
-            left = 16 * s;
-            *symbol = left;
-            at += all as usize;
+            u[d] = FIRST[s as usize] | ((word & ((1u64 << all) - 1)) >> len) as u32;
+            left[l] = 16 * s;
+            self.line[d] = left[l];
+            at[l] += all as usize;
+        };
+        let common = columns.iter().map(|c| c.len()).min().unwrap_or(0);
+        for j in 0..common {
+            for (l, c) in columns.iter().enumerate() {
+                sample(l, c.start + j);
+            }
         }
-        self.at[strip] = at as u32;
+        for (l, c) in columns.iter().enumerate() {
+            for d in c.start + common..c.end {
+                sample(l, d);
+            }
+        }
+        for (l, at) in at.into_iter().enumerate() {
+            self.at[first + l] = at as u32;
+        }
     }
 }
 

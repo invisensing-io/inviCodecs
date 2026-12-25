@@ -33,8 +33,9 @@ pub(crate) type Coefficients = [f32; COEFFICIENTS];
 /// Largest magnitude of a coefficient.
 pub(crate) const MAX_COEFFICIENT: f32 = 16.0;
 
-/// Lines the decoder rebuilds together.
+/// Lines the decoder rebuilds together, with AVX2 and without.
 pub(crate) const GROUP: usize = 16;
+const PORTABLE_GROUP: usize = 8;
 /// Columns between two of them.
 const LAG: usize = 4;
 /// Columns before and after a line of [`Lines`], that the vector kernel reads
@@ -158,8 +159,10 @@ fn round_to_i32<K: Isa>(x: f32) -> i32 {
         let a = x.abs();
         if a < TWO_23 { ((a + TWO_23) - TWO_23).copysign(x) } else { x }
     };
-    // the conversion of Rust stops at the largest integer
-    if r < 2_147_483_648.0 { r as i32 } else { i32::MIN }
+    let fits = (-2_147_483_648.0..2_147_483_648.0).contains(&r);
+    // SAFETY: a 32-bit integer.
+    let integer: i32 = unsafe { (if fits { r } else { 0.0 }).to_int_unchecked() };
+    if fits { integer } else { i32::MIN }
 }
 
 /// What is added to the base, from the errors of the columns before, from the
@@ -222,23 +225,31 @@ pub(crate) fn rebuild_first(s: &mut State, u: &[u32], line: &mut [i32]) {
 /// How many lines [`rebuild`] takes at once, in a chunk of `rows` lines. Its
 /// buffers are of that many lines: not many more than the chunk has.
 pub(crate) const fn group<K: Isa>(rows: usize) -> usize {
-    if K::AVX2 && rows > GROUP / 2 { GROUP } else { 1 }
+    let lines = if K::AVX2 { GROUP } else { PORTABLE_GROUP };
+    if rows > lines / 2 { lines } else { 1 }
 }
 
 /// Rebuilds `lines` lines from their residuals `u`, after line 0 of `k`. Both
 /// buffers have room for [`group`] lines.
 #[inline(always)]
 pub(crate) fn rebuild<K: Isa>(s: &mut State, u: &Lines<u32>, k: &mut Lines<i32>, lines: usize, c: &Coefficients) {
-    #[cfg(target_arch = "x86_64")]
-    if K::AVX2 && u.values.len() == GROUP * u.stride() {
-        assert!(k.stride() == u.stride() && k.values.len() == (GROUP + 1) * k.stride());
-        assert!(s.e0.len() == u.stride() && s.e1.len() == u.stride() && lines <= GROUP);
-        // SAFETY: `K::AVX2`, and the size of every buffer was just checked.
-        unsafe {
-            match s.extrapolation {
-                Extrapolation::Hold => avx2::rebuild::<true>(u, k, [&s.e0, &s.e1], c),
-                Extrapolation::Zero => avx2::rebuild::<false>(u, k, [&s.e0, &s.e1], c),
+    if u.values.len() > u.stride() {
+        let errors = [&s.e0[..], &s.e1[..]];
+        #[cfg(target_arch = "x86_64")]
+        if K::AVX2 {
+            assert!(u.values.len() == GROUP * u.stride() && lines <= GROUP);
+            assert!(k.stride() == u.stride() && k.values.len() == (GROUP + 1) * k.stride());
+            assert!(errors.iter().all(|e| e.len() == u.stride()));
+            // SAFETY: `K::AVX2`, and the size of every buffer was just checked.
+            unsafe {
+                match s.extrapolation {
+                    Extrapolation::Hold => avx2::rebuild::<true>(u, k, errors, c),
+                    Extrapolation::Zero => avx2::rebuild::<false>(u, k, errors, c),
+                }
             }
+        }
+        if !K::AVX2 {
+            rebuild_group::<K>(u, k, errors, s.extrapolation == Extrapolation::Hold, c);
         }
         // the errors of the last two lines, for the next group
         for i in lines.saturating_sub(2)..lines {
@@ -265,6 +276,85 @@ pub(crate) fn rebuild<K: Isa>(s: &mut State, u: &Lines<u32>, k: &mut Lines<i32>,
             left.rotate_left(1);
             left[LEFT - 1] = *e0;
         }
+    }
+}
+
+/// One value per line of the group.
+type PerLine<T> = [T; PORTABLE_GROUP];
+
+/// `values` of the line before each line: `first` for the first one.
+#[inline(always)]
+fn line_before<T: Copy>(values: &PerLine<T>, first: T) -> PerLine<T> {
+    std::array::from_fn(|l| if l == 0 { first } else { values[l - 1] })
+}
+
+#[inline(always)]
+fn add_term(sum: &mut PerLine<f32>, c: f32, e: &PerLine<f32>) {
+    for (sum, e) in sum.iter_mut().zip(e) {
+        *sum += c * e;
+    }
+}
+
+/// Rebuilds the lines 1 to PORTABLE_GROUP of `k`, all together: at step j, line
+/// l (from 0) is at column j - LAG l, so that what it needs of the lines before
+/// is there. `errors` are those of line 0 of `k`, and of the line before it.
+#[inline(always)]
+fn rebuild_group<K: Isa>(u: &Lines<u32>, k: &mut Lines<i32>, errors: [&[f32]; 2], hold: bool, c: &Coefficients) {
+    const LAST: usize = LAG * (PORTABLE_GROUP - 1);
+    let (n, stride) = (u.n, u.stride());
+    let steps = n + LAST;
+    // the margins have the columns before 0 and after n
+    let u: PerLine<&[u32]> = std::array::from_fn(|l| &u.values[l * stride + MARGIN - LAG * l..][..steps]);
+    let (first, others) = k.values.split_at_mut(stride);
+    let first = &first[MARGIN..][..steps + LAG];
+    let mut others = others.chunks_exact_mut(stride);
+    let k: PerLine<&mut [i32]> =
+        std::array::from_fn(|l| &mut others.next().expect("a line of k")[MARGIN - LAG * l..][..steps]);
+    let [before1, before2] = errors.map(|e| &e[MARGIN..][..steps + LAG]);
+    // Of the last 16 steps: the errors, and the errors and the integers of the
+    // line before.
+    let mut own = [[0f32; PORTABLE_GROUP]; 16];
+    let mut above = [[0f32; PORTABLE_GROUP]; 16];
+    let mut bases = [[0i32; PORTABLE_GROUP]; 16];
+    for d in 0..LAG {
+        above[(16 + d - LAG) % 16][0] = before1[d];
+        bases[(16 + d - LAG) % 16][0] = first[d];
+    }
+    for j in 0..steps {
+        let step = |back: usize| (16 + j - back) % 16;
+        let mut sum = above[step(4)].map(|here| c[5] * here);
+        for (c, back) in [(c[6], 5), (c[7], 3), (c[8], 6), (c[9], 2)] {
+            add_term(&mut sum, c, &above[step(back)]);
+        }
+        add_term(&mut sum, c[10], &line_before(&above[step(2 * LAG)], before2[j]));
+        for i in (0..LEFT).rev() {
+            add_term(&mut sum, c[i], &own[step(i + 1)]);
+        }
+        let mut error = [0i32; PORTABLE_GROUP];
+        for l in 0..PORTABLE_GROUP {
+            error[l] = unzigzag(u[l][j]);
+        }
+        for l in 0..PORTABLE_GROUP {
+            error[l] = error[l].wrapping_add(round_to_i32::<K>(sum[l]));
+        }
+        if j < LAST || j >= n {
+            // the errors are 0 outside the columns
+            for (l, error) in error.iter_mut().enumerate() {
+                if j < LAG * l || j >= n + LAG * l {
+                    *error = 0;
+                }
+            }
+        }
+        let mut v = if hold { bases[step(LAG)] } else { [0; PORTABLE_GROUP] };
+        for l in 0..PORTABLE_GROUP {
+            v[l] = v[l].wrapping_add(error[l]);
+        }
+        for l in 0..PORTABLE_GROUP {
+            k[l][j] = v[l];
+        }
+        own[step(0)] = error.map(|e| e as f32);
+        above[step(0)] = line_before(&own[step(0)], before1[j + LAG]);
+        bases[step(0)] = line_before(&v, first[j + LAG]);
     }
 }
 
