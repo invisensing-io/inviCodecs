@@ -6,7 +6,8 @@
 //! pair: one read gives both, and the next symbol starts right after them.
 //! The decoder advances the 32 strips side by side.
 
-use super::model::{self, CLASSES, PAIR_CLASSES, PAIR_SUMS, PAIR_SYMBOLS, STEADY_CLASSES, SUMS, bit_length};
+use super::context::{self, CONTEXTS};
+use super::model::{self, CLASSES, PAIR_CLASSES, PAIR_SUMS, PAIR_SYMBOLS, STEADY_CLASSES, bit_length, level};
 use super::predict::Steady;
 use crate::Error;
 use crate::bits::Bytes;
@@ -18,11 +19,11 @@ use crate::strips::{self, LANES, STRIPS, Strips};
 const STREAMS: Error = Error::Corrupt("bit streams");
 
 /// What the encoder keeps of a residual: raw bits (15), and the key above:
-/// sum x CLASSES + class, or for a steady column
-/// STEADY_KEYS + sum x STEADY_CLASSES + class.
+/// context x CLASSES + class, or for a steady column
+/// STEADY_KEYS + context x STEADY_CLASSES + class.
 pub(crate) const KEY_SHIFT: u32 = 15;
-pub(crate) const STEADY_KEYS: usize = SUMS * CLASSES;
-pub(crate) const KEYS: usize = STEADY_KEYS + SUMS * STEADY_CLASSES;
+pub(crate) const STEADY_KEYS: usize = CONTEXTS * CLASSES;
+pub(crate) const KEYS: usize = STEADY_KEYS + CONTEXTS * STEADY_CLASSES;
 
 /// The residual of a symbol of a column that is not steady.
 #[inline(always)]
@@ -72,13 +73,13 @@ impl Writer {
         let mut bits = 0;
         let codes = (steady.period != 1).then(|| {
             let counts = counts.as_chunks::<CLASSES>().0;
-            let codes = Codes::<SUMS, CLASSES>::new(counts);
+            let codes = Codes::<CONTEXTS, CLASSES>::new(counts);
             bits += codes.bits + raw_total(counts, model::raw_bits);
             codes
         });
         let steady_codes = (steady.period != 0).then(|| {
             let counts = steady_counts.as_chunks::<STEADY_CLASSES>().0;
-            let codes = Codes::<SUMS, STEADY_CLASSES>::new(counts);
+            let codes = Codes::<CONTEXTS, STEADY_CLASSES>::new(counts);
             bits += codes.bits + raw_total(counts, model::steady_raw_bits);
             codes
         });
@@ -206,11 +207,11 @@ fn raw_total<const N: usize>(counts: &[[u32; N]], raw_bits: impl Fn(usize) -> u3
 #[derive(Default)]
 struct Tables {
     /// Per code and next 11 bits. Alone: length of the code (4 bits), number
-    /// of raw bits (4), bit length of the residual (5), its first value.
+    /// of raw bits (4), level of the residual (5), its first value.
     /// Pairs: length of the code (4 bits), numbers of raw bits (5 each), first
     /// values (7 each).
     slots: Vec<u32>,
-    /// Code of every sum, for the vector kernel by 16.
+    /// Code of every context, for the vector kernel by 16.
     map: [[u8; 16]; 4],
 }
 
@@ -236,8 +237,8 @@ impl Tables {
 
     /// The entry of the next symbol of a stream.
     #[inline(always)]
-    fn entry(&self, sum: u8, word: u64) -> u32 {
-        let table = self.map.as_flattened()[sum as usize & 63] as usize;
+    fn entry(&self, context: u8, word: u64) -> u32 {
+        let table = self.map.as_flattened()[context as usize & 63] as usize;
         self.slots[table * SLOTS + (word as usize & (SLOTS - 1))]
     }
 
@@ -248,7 +249,7 @@ impl Tables {
 
 /// Entry of a residual alone.
 fn entry(len: u32, raw_bits: u32, first: u32) -> u32 {
-    len | raw_bits << 4 | bit_length(first) << 8 | first << 13
+    len | raw_bits << 4 | level(first & 0xFFFF) << 8 | first << 13
 }
 
 /// Buffers of the decoder.
@@ -265,7 +266,9 @@ pub(crate) struct Reader {
     end: [u32; STRIPS],
     /// Next bit of every stream.
     at: [u32; STRIPS],
-    /// Bit lengths of the line before, step after step.
+    /// For residuals alone.
+    steps: context::Steps,
+    /// For pairs: bit lengths of the line before, step after step.
     up: Vec<u8>,
 }
 
@@ -283,10 +286,10 @@ impl Reader {
             1 => {
                 self.pairs = false;
                 if steady.period != 1 {
-                    tables.build::<SUMS, CLASSES>(r, |s, len| entry(len, model::raw_bits(s), model::base(s)))?;
+                    tables.build::<CONTEXTS, CLASSES>(r, |s, len| entry(len, model::raw_bits(s), model::base(s)))?;
                 }
                 if steady.period != 0 {
-                    steady_tables.build::<SUMS, STEADY_CLASSES>(r, |s, len| {
+                    steady_tables.build::<CONTEXTS, STEADY_CLASSES>(r, |s, len| {
                         entry(len, model::steady_raw_bits(s), model::steady_base(s))
                     })?;
                 }
@@ -314,6 +317,7 @@ impl Reader {
         }
         self.bytes.resize(self.bytes.len() + padding(strips), 0);
         self.at = [0; STRIPS];
+        self.steps.begin(strips.width);
         self.up.clear();
         self.up.resize(strips.width * STRIPS, 0);
         Ok(())
@@ -327,6 +331,7 @@ impl Reader {
     pub(crate) fn decode<K: Isa>(&mut self, rows: usize, strips: &Strips, out: &mut [i16]) -> Result<(), Error> {
         let per_line = strips.width * STRIPS;
         assert!(out.len() == rows * per_line && self.up.len() == per_line);
+        assert!(self.steps.contexts.len() == strips.width && self.steps.levels.len() == strips.width);
         // one of the two may have no slots: the steps do not use it
         let period = self.steady.map_or(0, |s| s.period);
         assert!((period == 1 || self.tables[0].is_whole()) && (period == 0 || self.tables[1].is_whole()));
@@ -338,7 +343,7 @@ impl Reader {
             } else {
                 #[cfg(target_arch = "x86_64")]
                 if K::AVX2 {
-                    // SAFETY: `K::AVX2`; the size of `line`, `up` and `slots`
+                    // SAFETY: `K::AVX2`; the size of `line`, `steps` and `slots`
                     // was checked above. At the start of a line every stream
                     // is inside its bytes, and `padding` bytes follow.
                     unsafe { avx2::line(self, strips, line) };
@@ -346,6 +351,7 @@ impl Reader {
                 if !K::AVX2 {
                     self.singles(strips, line);
                 }
+                self.steps.next();
             }
             // Checked after every line: the reads rely on it.
             let inside = |i: usize| self.at[i] as usize <= 8 * (self.end[i] - self.first[i]) as usize;
@@ -370,23 +376,20 @@ impl Reader {
 
     fn singles(&mut self, strips: &Strips, out: &mut [i16]) {
         for i in 0..STRIPS {
-            let mut left = self.up[i];
             for j in 0..strips.width {
-                let o = j * STRIPS + i;
                 if j >= strips.columns(i).len() {
-                    (self.up[o], out[o]) = (0, 0);
+                    self.steps.levels[j][i] = self.steps.levels[j.saturating_sub(1)][i];
                     continue;
                 }
                 let steady = self.steady.is_some_and(|s| s.has(j));
                 let word = self.word(i);
-                let e = self.tables[steady as usize].entry(self.up[o] + left, word);
+                let e = self.tables[steady as usize].entry(self.steps.contexts[j][i], word);
                 let (len, k) = (e & 15, e >> 4 & 15);
                 let raw = (word >> len) as u32 & ((1 << k) - 1);
                 let u = (e >> 13) + (raw << (2 * steady as u32));
                 self.at[i] += len + k;
-                left = (e >> 8 & 31) as u8;
-                self.up[o] = left;
-                out[o] = if steady { unzigzag(u >> 2) << 2 | (u & 3) as i16 } else { unzigzag(u) };
+                self.steps.levels[j][i] = (e >> 8 & 31) as u8;
+                out[j * STRIPS + i] = if steady { unzigzag(u >> 2) << 2 | (u & 3) as i16 } else { unzigzag(u) };
             }
         }
     }
@@ -468,14 +471,14 @@ mod avx2 {
 
     struct Codes {
         slots: *const i32,
-        map: [__m256i; 3],
+        map: [__m256i; 2],
     }
 
     struct Group {
-        /// First byte of the streams, next bit, bit lengths on the left.
+        /// First byte of the streams, next bit, levels on the left.
         first: __m256i,
         at: __m256i,
-        left: __m256i,
+        level: __m256i,
         /// Columns of the strips.
         columns: __m256i,
     }
@@ -494,31 +497,21 @@ mod avx2 {
     /// Column `j` of 8 strips; `SOME` if not all of them may have it.
     ///
     /// # Safety
-    /// `up` and `out` point to 8 values; 4 bytes can be read at the position
+    /// `table`, `levels` and `out` point to 8 values; 4 bytes can be read at the position
     /// of every stream; the slots cover every code of the map.
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn step<const FIRST: bool, const SOME: bool, const STEADY: bool>(
+    unsafe fn step<const SOME: bool, const STEADY: bool>(
         group: &mut Group,
-        t: &Codes,
+        slots: *const i32,
         bytes: *const i32,
         j: usize,
-        up: *mut u8,
+        table: *const u8,
+        levels: *mut u8,
         out: *mut i16,
     ) {
-        // SAFETY: 8 bytes at `up`.
-        let above = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(up.cast()) });
-        let sum = _mm256_add_epi32(above, if FIRST { above } else { group.left });
-        // The map has 48 entries of one byte. A shuffle reads 16 of them, and
-        // gives 0 where the index has its high bit set.
-        let i0 = _mm256_add_epi8(sum, _mm256_set1_epi32(0x8080_8070_u32 as i32));
-        let i1 =
-            _mm256_adds_epu8(_mm256_sub_epi8(sum, _mm256_set1_epi32(16)), _mm256_set1_epi32(0x8080_8070_u32 as i32));
-        let i2 = _mm256_add_epi8(sum, _mm256_set1_epi32(0x8080_80E0_u32 as i32));
-        let table = _mm256_or_si256(
-            _mm256_or_si256(_mm256_shuffle_epi8(t.map[0], i0), _mm256_shuffle_epi8(t.map[1], i1)),
-            _mm256_shuffle_epi8(t.map[2], i2),
-        );
+        // SAFETY: 8 bytes at `table`.
+        let table = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(table.cast()) });
         let byte = _mm256_add_epi32(group.first, _mm256_srli_epi32(group.at, 3));
         // SAFETY: the caller's.
         let word = unsafe { _mm256_i32gather_epi32::<1>(bytes, byte) };
@@ -527,22 +520,22 @@ mod avx2 {
         let slot = _mm256_and_si256(word, _mm256_set1_epi32(SLOTS as i32 - 1));
         let index = _mm256_or_si256(_mm256_slli_epi32(table, huffman::MAX_CODE as i32), slot);
         // SAFETY: the number of the code is one of the map.
-        let e = unsafe { _mm256_i32gather_epi32::<4>(t.slots, index) };
+        let e = unsafe { _mm256_i32gather_epi32::<4>(slots, index) };
         let fifteen = _mm256_set1_epi32(15);
         let len = _mm256_and_si256(e, fifteen);
         let k = _mm256_and_si256(_mm256_srli_epi32(e, 4), fifteen);
-        let mut length = _mm256_and_si256(_mm256_srli_epi32(e, 8), _mm256_set1_epi32(31));
+        let mut level = _mm256_and_si256(_mm256_srli_epi32(e, 8), _mm256_set1_epi32(31));
         let raw = _mm256_andnot_si256(_mm256_sllv_epi32(_mm256_set1_epi32(-1), k), _mm256_srlv_epi32(word, len));
         let raw = if STEADY { _mm256_slli_epi32(raw, 2) } else { raw };
         let u = _mm256_add_epi32(_mm256_srli_epi32(e, 13), raw);
         let mut total = _mm256_add_epi32(len, k);
         if SOME {
             let lanes = _mm256_cmpgt_epi32(group.columns, _mm256_set1_epi32(j as i32));
-            length = _mm256_and_si256(length, lanes);
+            level = _mm256_blendv_epi8(group.level, level, lanes);
             total = _mm256_and_si256(total, lanes);
         }
         group.at = _mm256_add_epi32(group.at, total);
-        group.left = length;
+        group.level = level;
         let residual = if STEADY {
             // the sign is bit 2: `u` is 4 times a zig-zag, plus two bits
             let sign = _mm256_srai_epi32(_mm256_slli_epi32(u, 29), 31);
@@ -553,17 +546,17 @@ mod avx2 {
             let sign = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_and_si256(u, _mm256_set1_epi32(1)));
             _mm256_xor_si256(_mm256_srli_epi32(u, 1), sign)
         };
-        // SAFETY: 8 values at `out` and at `up`.
+        // SAFETY: 8 values at `out` and at `levels`.
         unsafe {
             _mm_storeu_si128(out.cast(), low_halves(residual));
-            _mm_storel_epi64(up.cast(), _mm_packus_epi16(low_halves(length), _mm_setzero_si128()));
+            _mm_storel_epi64(levels.cast(), _mm_packus_epi16(low_halves(level), _mm_setzero_si128()));
         }
     }
 
     /// One line of all strips.
     ///
     /// # Safety
-    /// `out` and `r.up` have 32 values per step; every stream is inside its
+    /// `out` and `r.steps` have 32 values per step; every stream is inside its
     /// bytes, with `padding` bytes after the last one; the slots cover every
     /// code of the map.
     #[target_feature(enable = "avx2")]
@@ -581,7 +574,7 @@ mod avx2 {
                 Group {
                     first: _mm256_loadu_si256(r.first.as_ptr().add(g * LANES).cast()),
                     at: _mm256_loadu_si256(r.at.as_ptr().add(g * LANES).cast()),
-                    left: _mm256_setzero_si256(),
+                    level: _mm256_setzero_si256(),
                     columns: _mm256_loadu_si256(columns.as_ptr().cast()),
                 }
             };
@@ -589,34 +582,44 @@ mod avx2 {
         };
         let steady = r.steady.unwrap_or(Steady { period: 0 });
         let bytes = r.bytes.as_ptr().cast();
-        let (up, out) = (r.up.as_mut_ptr(), out.as_mut_ptr());
+        let (contexts, levels) = (&r.steps.contexts, r.steps.levels.as_mut_ptr().cast::<u8>());
+        let out = out.as_mut_ptr();
         macro_rules! step {
-            ($first:literal, $some:literal, $j:expr) => {
+            ($some:literal, $j:expr) => {
                 if steady.has($j) {
-                    step!($first, $some, true, &codes[1], $j);
+                    step!($some, true, &codes[1], $j);
                 } else {
-                    step!($first, $some, false, &codes[0], $j);
+                    step!($some, false, &codes[0], $j);
                 }
             };
-            ($first:literal, $some:literal, $steady:literal, $codes:expr, $j:expr) => {
+            ($some:literal, $steady:literal, $codes:expr, $j:expr) => {
+                let Codes { slots, map } = $codes;
+                let mut tables = [0; STRIPS];
+                // SAFETY: 32 bytes each.
+                unsafe {
+                    let context = _mm256_loadu_si256(contexts[$j].as_ptr().cast());
+                    // A shuffle reads 16 bytes of the map, and gives 0 where the
+                    // index has its high bit set.
+                    let low = _mm256_shuffle_epi8(map[0], _mm256_add_epi8(context, _mm256_set1_epi8(0x70)));
+                    let high = _mm256_shuffle_epi8(map[1], _mm256_sub_epi8(context, _mm256_set1_epi8(16)));
+                    _mm256_storeu_si256(tables.as_mut_ptr().cast(), _mm256_or_si256(low, high));
+                }
                 for (g, group) in groups.iter_mut().enumerate() {
                     let o = ($j * GROUPS + g) * LANES;
                     // SAFETY: `o + 8` is at most `width` * 32, and a line takes
                     // at most 3 bytes per step from a stream.
-                    unsafe { step::<$first, $some, $steady>(group, $codes, bytes, $j, up.add(o), out.add(o)) };
+                    unsafe {
+                        let table = tables.as_ptr().add(g * LANES);
+                        step::<$some, $steady>(group, *slots, bytes, $j, table, levels.add(o), out.add(o))
+                    };
                 }
             };
         }
-        if strips.common == 0 {
-            step!(true, true, 0);
-        } else {
-            step!(true, false, 0);
+        for j in 0..strips.common {
+            step!(false, j);
         }
-        for j in 1..strips.common {
-            step!(false, false, j);
-        }
-        for j in strips.common.max(1)..strips.width {
-            step!(false, true, j);
+        for j in strips.common..strips.width {
+            step!(true, j);
         }
         for (g, group) in groups.iter().enumerate() {
             // SAFETY: 8 strips are 32 bytes.
@@ -636,11 +639,12 @@ mod tests {
         let steady = Steady { period };
         let strips = Strips::aligned(cols, period.max(1));
         let mut coded = vec![0; u.len()];
-        let (mut up, mut lengths) = (vec![0u8; cols], vec![0u8; cols]);
+        let mut columns = context::Columns::default();
+        columns.begin(cols);
         let mut counts = vec![0u32; KEYS];
         for (u, out) in u.chunks(cols).zip(coded.chunks_mut(cols)) {
-            symbols::<K>(u, &up, &strips, steady, &mut lengths, out);
-            std::mem::swap(&mut up, &mut lengths);
+            symbols::<K>(u, &columns.contexts, steady, &mut columns.levels, out);
+            columns.next(&strips);
             for s in out {
                 counts[(*s >> KEY_SHIFT) as usize] += 1;
             }

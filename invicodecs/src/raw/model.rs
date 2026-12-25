@@ -9,8 +9,9 @@
 //! are so small that a code of a whole number of bits would waste some of
 //! them. A pair has coarser classes, of which it takes one symbol.
 //!
-//! The code of a symbol depends on the sum of the bit lengths of the
-//! residuals next to it, one line up and one column left.
+//! The code of a pair depends on the sum of the bit lengths of the residuals
+//! next to it, one line up and one column left; `context.rs` says what the one
+//! of a residual alone depends on.
 
 pub(crate) const fn bit_length(u: u32) -> u32 {
     32 - u.leading_zeros()
@@ -18,8 +19,18 @@ pub(crate) const fn bit_length(u: u32) -> u32 {
 
 /// Residuals one by one.
 pub(crate) const CLASSES: usize = 64;
-/// Values of the sum of two bit lengths (0 to 16 each).
-pub(crate) const SUMS: usize = 33;
+
+/// Size of a residual to half an octave: 0, 1, then 2 for 2, 3 for 3, 4 for 4
+/// and 5, 5 for 6 and 7... 31 at most.
+#[inline(always)]
+pub(crate) const fn level(u: u32) -> u32 {
+    if u < 2 {
+        u
+    } else {
+        let s = bit_length(u);
+        2 * (s - 1) + (u >> (s - 2) & 1)
+    }
+}
 
 /// Raw bits that follow a class.
 pub(crate) const fn raw_bits(class: usize) -> u32 {
@@ -95,6 +106,7 @@ mod tests {
             next += 1 << raw_bits(c);
         }
         assert_eq!(next, 1 << 16);
+        assert!((1..1 << 16).all(|u| level(u) - level(u - 1) <= 1) && level(0xFFFF) == 31);
         for u in 0..1 << 16 {
             let class = (0..STEADY_CLASSES).rev().find(|&c| c as u32 & 3 == u & 3 && steady_base(c) <= u).unwrap();
             assert!((u - steady_base(class)) >> 2 < 1 << steady_raw_bits(class));

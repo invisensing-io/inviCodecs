@@ -282,15 +282,29 @@ The symbol of a pair is `16 k1 + k2`, with `k1` the class of the first residual
 and `k2` that of the second: there are 256 symbols. The raw bits of the first
 residual come before those of the second.
 
-**Contexts.** The code of a symbol is chosen by its *context*, the sum of the bit
-lengths of residuals already decoded. For the column `d` (the first one of the
-pair) of line `t`:
+**Contexts, `N = 1`.** The code of a symbol is chosen by its *context*: how large
+the residuals have been lately in its column and in the two next to it. The
+*level* `y` of a residual is its size to half an octave: `y = u` if `u < 2`, else
+`2 (bitlen(u) - 1) + (the bit under the leading one)`, 31 at most. With `A` the
+running average of the levels of a column, in integers:
 
-    N = 1:  context = bitlen(u[t-1][d]) + bitlen(u[t][d-1])                        (0 to 32)
-    N = 2:  context = bitlen(u[t-1][d]) + bitlen(u[t-1][d+1]) + bitlen(u[t][d-1])  (0 to 48)
+    A[-1][d] = 0
+    A[0][d]  = 16 y[0][d]
+    A[t][d]  = A[t-1][d] - (A[t-1][d] >> 3) + 2 y[t][d]
+    context  = (A[t-1][d-1] + 2 A[t-1][d] + A[t-1][d+1]) >> 6        (0 to 31)
 
-- on line 0, `bitlen(u[t-1][...])` counts as 0 (the lines are those of the
-  chunk: bands do not matter here);
+where a column next to `d` that is not in the strip of `d` is replaced by `d`
+itself. The lines are those of the chunk: bands do not matter here. In a steady
+column, `u` is the whole number, its two low bits included. As the contexts of a
+line come from the lines before, a decoder knows them all before it reads the
+line.
+
+**Contexts, `N = 2`.** The context is the sum of the bit lengths of residuals
+already decoded. For the pair of the columns `d` and `d + 1` of line `t`:
+
+    context = bitlen(u[t-1][d]) + bitlen(u[t-1][d+1]) + bitlen(u[t][d-1])            (0 to 48)
+
+- on line 0, `bitlen(u[t-1][...])` counts as 0;
 - in the first column of a strip, `bitlen(u[t][d-1])` is replaced by
   `bitlen(u[t-1][d])`;
 - where a pair has no second column, `bitlen(u[t-1][d+1])` counts as 0.
@@ -299,8 +313,8 @@ The codes are written as described in section 6.6:
 
 | Codes | Contexts | Symbols | Bits of a symbol (`q`) |
 |---|---|---|---|
-| `N = 1`, columns that are not steady; absent if `G = 1` | 33 | 64 | 6 |
-| `N = 1`, steady columns; absent if `G = 0` | 33 | 224 | 8 |
+| `N = 1`, columns that are not steady; absent if `G = 1` | 32 | 64 | 6 |
+| `N = 1`, steady columns; absent if `G = 0` | 32 | 224 | 8 |
 | `N = 2` | 49 | 256 | 8 |
 
 Where both of the first two are there, they come in this order, each with its

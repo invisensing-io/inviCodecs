@@ -6,7 +6,7 @@
 //! one after the other, and both give the same bits.
 
 use super::entropy::{KEY_SHIFT, STEADY_KEYS};
-use super::model::{CLASSES, STEADY_CLASSES, bit_length};
+use super::model::{CLASSES, STEADY_CLASSES, bit_length, level};
 use super::{Predictor, SampleRange};
 use crate::kernel::Isa;
 use crate::strips::{STRIPS, Strips};
@@ -123,13 +123,13 @@ pub(crate) fn residuals<K: Isa>(
 
 /// The symbol of a residual: raw bits, key.
 #[inline(always)]
-pub(crate) fn symbol(u: u32, sum: u32, steady: bool) -> u32 {
+pub(crate) fn symbol(u: u32, context: u8, steady: bool) -> u32 {
     if steady {
         let (raw, class) = class_of(u >> 2);
-        return raw | (STEADY_KEYS as u32 + sum * STEADY_CLASSES as u32 + (class << 2 | u & 3)) << KEY_SHIFT;
+        return raw | (STEADY_KEYS as u32 + context as u32 * STEADY_CLASSES as u32 + (class << 2 | u & 3)) << KEY_SHIFT;
     }
     let (raw, class) = class_of(u);
-    raw | (sum * CLASSES as u32 + class) << KEY_SHIFT
+    raw | (context as u32 * CLASSES as u32 + class) << KEY_SHIFT
 }
 
 /// Raw bits and class of a residual.
@@ -144,34 +144,19 @@ fn class_of(u: u32) -> (u32, u32) {
     (u & ((1 << k) - 1), class)
 }
 
-/// Symbols and bit lengths of a line. `up` holds the bit lengths of the line
-/// before. The left neighbour of a strip's first column is the one above it.
+/// Symbols and levels of a line.
 #[inline(always)]
-pub(crate) fn symbols<K: Isa>(
-    u: &[u32],
-    up: &[u8],
-    strips: &Strips,
-    steady: Steady,
-    lengths: &mut [u8],
-    out: &mut [u32],
-) {
+pub(crate) fn symbols<K: Isa>(u: &[u32], contexts: &[u8], steady: Steady, levels: &mut [u8], out: &mut [u32]) {
     let n = u.len();
-    assert!(up.len() == n && lengths.len() == n && out.len() >= n);
+    assert!(contexts.len() == n && levels.len() == n && out.len() >= n);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `K::AVX2`, and the lengths were checked above.
-    let first = if K::AVX2 { unsafe { avx2::symbols(u, up, steady, lengths, out) } } else { 0 };
+    let first = if K::AVX2 { unsafe { avx2::symbols(u, contexts, steady, levels, out) } } else { 0 };
     #[cfg(not(target_arch = "x86_64"))]
     let first = 0;
     for d in first..n {
-        lengths[d] = bit_length(u[d]) as u8;
-        let left = if d == 0 { 0 } else { lengths[d - 1] };
-        out[d] = symbol(u[d], (up[d] + left) as u32, steady.has(d));
-    }
-    for i in 0..STRIPS {
-        let d = strips.start[i];
-        if strips.start[i + 1] > d {
-            out[d] = symbol(u[d], 2 * up[d] as u32, steady.has(d));
-        }
+        levels[d] = level(u[d]) as u8;
+        out[d] = symbol(u[d], contexts[d], steady.has(d));
     }
 }
 
@@ -393,54 +378,52 @@ mod avx2 {
     /// As checked by `super::symbols`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(super) unsafe fn symbols(u: &[u32], up: &[u8], steady: Steady, lengths: &mut [u8], out: &mut [u32]) -> usize {
-        let zero = _mm256_setzero_si256();
-        let (three, sixteen) = (_mm256_set1_epi32(3), _mm256_set1_epi32(16));
-        let rotate = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    pub(super) unsafe fn symbols(
+        u: &[u32],
+        contexts: &[u8],
+        steady: Steady,
+        levels: &mut [u8],
+        out: &mut [u32],
+    ) -> usize {
         // for the steady columns: two low bits apart, and other keys
         let lanes = steady_lanes(steady, 0);
-        let apart = _mm256_and_si256(lanes, _mm256_set1_epi32(2));
-        let low = _mm256_and_si256(lanes, three);
         let pick =
             |a: usize, b: usize| _mm256_blendv_epi8(_mm256_set1_epi32(a as i32), _mm256_set1_epi32(b as i32), lanes);
+        let (apart, low) = (pick(0, 2), pick(0, 3));
         let (classes, first_key) = (pick(CLASSES, STEADY_CLASSES), pick(0, STEADY_KEYS));
-        let mut before = zero;
+        let (class_zero, raw_zero) = (pick(508, 516), pick(129, 131));
         let mut d = 0;
         while d + 8 <= u.len() {
             // SAFETY: 8 values at d in every slice.
-            let (v, above) = unsafe {
+            let (v, context) = unsafe {
                 (
                     _mm256_loadu_si256(u.as_ptr().add(d).cast()),
-                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(up.as_ptr().add(d).cast())),
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(contexts.as_ptr().add(d).cast())),
                 )
             };
-            // bit length: the exponent of the value as f32 (exact below 2^24)
-            let exponent = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(v)), 23);
-            let s =
-                _mm256_andnot_si256(_mm256_cmpeq_epi32(v, zero), _mm256_sub_epi32(exponent, _mm256_set1_epi32(126)));
-            let rotated = _mm256_permutevar8x32_epi32(s, rotate);
-            let left = _mm256_blend_epi32(rotated, before, 1);
-            before = rotated;
+            // As f32 (exact below 2^24), a number has its bit length in the
+            // bits 23 and up, plus 126, and under them the bits that follow
+            // the leading one.
+            let float = _mm256_castps_si256(_mm256_cvtepi32_ps(v));
+            let level = _mm256_max_epi32(
+                _mm256_sub_epi32(_mm256_srli_epi32(float, 22), _mm256_set1_epi32(254)),
+                _mm256_min_epi32(v, _mm256_set1_epi32(1)),
+            );
             let two_low = _mm256_and_si256(v, low);
             let v = _mm256_srlv_epi32(v, apart);
-            let small = _mm256_cmpgt_epi32(sixteen, v);
-            let k = _mm256_andnot_si256(small, _mm256_sub_epi32(_mm256_sub_epi32(s, apart), three));
-            // 16 + 4 (s - 5) + next two bits = 4 k + 4 + (4 + next two bits)
-            let large = _mm256_add_epi32(
-                _mm256_slli_epi32(k, 2),
-                _mm256_add_epi32(_mm256_srlv_epi32(v, k), _mm256_set1_epi32(4)),
-            );
+            let small = _mm256_cmpgt_epi32(_mm256_set1_epi32(16), v);
+            let k = _mm256_andnot_si256(small, _mm256_sub_epi32(_mm256_srli_epi32(float, 23), raw_zero));
+            let large = _mm256_sub_epi32(_mm256_srli_epi32(float, 21), class_zero);
             let class = _mm256_or_si256(_mm256_sllv_epi32(_mm256_blendv_epi8(large, v, small), apart), two_low);
             let raw = _mm256_andnot_si256(_mm256_sllv_epi32(_mm256_set1_epi32(-1), k), v);
             // small numbers: a 16-bit product is enough
-            let sum = _mm256_add_epi32(above, left);
-            let key = _mm256_add_epi32(_mm256_madd_epi16(sum, classes), _mm256_add_epi32(first_key, class));
+            let key = _mm256_add_epi32(_mm256_madd_epi16(context, classes), _mm256_add_epi32(first_key, class));
             let symbol = _mm256_or_si256(raw, _mm256_slli_epi32(key, KEY_SHIFT as i32));
-            let words = _mm_packus_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+            let words = _mm_packus_epi32(_mm256_castsi256_si128(level), _mm256_extracti128_si256(level, 1));
             // SAFETY: as above.
             unsafe {
                 _mm256_storeu_si256(out.as_mut_ptr().add(d).cast(), symbol);
-                _mm_storel_epi64(lengths.as_mut_ptr().add(d).cast(), _mm_packus_epi16(words, words));
+                _mm_storel_epi64(levels.as_mut_ptr().add(d).cast(), _mm_packus_epi16(words, words));
             }
             d += 8;
         }

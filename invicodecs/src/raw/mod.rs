@@ -6,6 +6,7 @@
 //! coefficients fitted on the chunk itself, and the residuals get static
 //! Huffman codes. `FORMAT.md` describes the bytes.
 
+mod context;
 mod entropy;
 mod fit;
 mod model;
@@ -215,8 +216,7 @@ pub struct Encoder {
     cur: Vec<i16>,
     prev: Vec<i16>,
     residuals: Vec<u32>,
-    lengths: Vec<u8>,
-    lengths_up: Vec<u8>,
+    columns: context::Columns,
     symbols: Vec<u32>,
     counts: Vec<u32>,
     writer: entropy::Writer,
@@ -335,9 +335,7 @@ fn encode_residuals<K: Isa>(
         line.resize(n + 2 * PAD, 0);
     }
     e.residuals.resize(n, 0);
-    e.lengths.resize(n, 0);
-    e.lengths_up.clear();
-    e.lengths_up.resize(n, 0);
+    e.columns.begin(n);
     e.symbols.resize(rows * n, 0);
     e.counts.clear();
     e.counts.resize(4 * keys, 0);
@@ -377,7 +375,8 @@ fn encode_residuals<K: Isa>(
             };
         }
         let line = &mut e.symbols[t * n..(t + 1) * n];
-        predict::symbols::<K>(&e.residuals[..n], &e.lengths_up[..n], &strips, steady, &mut e.lengths[..n], line);
+        predict::symbols::<K>(&e.residuals[..n], &e.columns.contexts, steady, &mut e.columns.levels, line);
+        e.columns.next(&strips);
         // four counters in turn: equal neighbours do not wait for each other
         let (c0, rest) = e.counts.split_at_mut(keys);
         let (c1, rest) = rest.split_at_mut(keys);
@@ -392,7 +391,6 @@ fn encode_residuals<K: Isa>(
         for &v in quads.remainder() {
             c0[(v >> entropy::KEY_SHIFT) as usize] += 1;
         }
-        std::mem::swap(&mut e.lengths, &mut e.lengths_up);
     }
 
     let (counts, others) = e.counts.split_at_mut(keys);
