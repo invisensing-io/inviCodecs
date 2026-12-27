@@ -9,7 +9,7 @@ authors.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# Not published yet: the format is frozen by the first tagged release.
+# Not on crates.io: a release is a tag of the repository.
 publish = false
 
 [dependencies]

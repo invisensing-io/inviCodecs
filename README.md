@@ -22,8 +22,8 @@ its own predictors and tables, and is decoded without any other.
 - **Described.** [FORMAT.md](FORMAT.md) is enough to write another decoder.
   `golden/` has chunks to test it with.
 
-**Status:** before the first release. The format may still change; do not keep
-files written with this version.
+**Status:** 0.1.0 is the first release. The format is frozen from it on: every
+later version reads the files it writes.
 
 ## In Rust
 

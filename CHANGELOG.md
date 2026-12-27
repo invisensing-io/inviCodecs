@@ -7,7 +7,7 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 
 ### inviCodec Raw
 
-- **2.0** (unreleased): int16, lossless. Least-squares predictor on the line and
+- **2.0** (library 0.1.0): int16, lossless. Least-squares predictor on the line and
   the line before. Huffman codes for one residual, chosen by a running average
   of the sizes in the columns around it, or for two. 32 bit streams. Low bits
   that are always zero left out; two low bits that seldom change along the line
@@ -17,7 +17,7 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 
 ### inviCodec Phase
 
-- **2.0** (unreleased): float32 phase rounded to 2^-13 rad. Prediction from the
+- **2.0** (library 0.1.0): float32 phase rounded to 2^-13 rad. Prediction from the
   line before or from none, chosen for each chunk, with a correction of eleven
   terms (five on the left, five on the line before, one two lines before) fitted
   for the size of the residuals. Huffman codes for the size of the residuals to
@@ -29,12 +29,12 @@ in every chunk; `FORMAT.md`, section 3, says what its two numbers mean.
 
 ## Library
 
-### Unreleased (0.1.0)
+### 0.1.0
+
+The first release. The format is frozen from it on: every later version reads
+the chunks it writes (`FORMAT.md`, section 3).
 
 - Crate `invicodecs`: both codecs, chunk format version 1. Portable code and
   AVX2 kernels chosen when the program runs; both give the same bytes.
 - Crate `invicodecs-hdf5`: HDF5 filter, as a dynamic plugin and for
   registration inside a program, under the interim identifier 48213.
-
-Until the first tagged release, the format may still change without a new
-version number.

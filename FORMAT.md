@@ -144,8 +144,8 @@ says which version of the codec wrote it.
   library, which chunks do not record.
 
 `CHANGELOG.md` lists the versions of each codec. The format is final from the
-first tagged release of the library on; chunks written before it may not be
-readable later.
+first release of the library, 0.1.0, on; chunks written before it may not be
+readable.
 
 ## 4. Stored body
 
